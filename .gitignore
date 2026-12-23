@@ -1,0 +1,16 @@
+/target/
+
+# Private books for local testing. Never commit these.
+/test-books/
+
+# Audio is ignored everywhere except the public-domain LibriVox fixtures.
+*.[mM][pP]3
+*.[mM]4[aAbB]
+*.[aA][aA][cC]
+*.[aA][aA][xX]
+*.[aA][aA][xX][cC]
+*.[fF][lL][aA][cC]
+*.[oO][gG][gG]
+*.[oO][pP][uU][sS]
+*.[wW][aA][vV]
+!/fixtures/librivox/**
