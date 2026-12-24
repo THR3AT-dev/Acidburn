@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Only a test, without a release.
+  pull_request:
+    paths: ["packaging/**", ".github/workflows/release.yml", "Cargo.toml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ffmpeg:
+    name: small FFmpeg
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install compilers
+        run: sudo apt-get update && sudo apt-get install -y nasm mingw-w64
+      - name: Build
+        run: |
+          packaging/build-ffmpeg.sh windows out
+          # Parts of the compiler's library end up in the programs.
+          cp /usr/share/doc/mingw-w64-common/copyright out/MinGW-w64-LICENSE.txt
+          tar -czf ffmpeg-source.tar.gz -C out --transform 's/^source/ffmpeg-source/' source
+          rm -r out/source
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg
+          path: out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-source
+          path: ffmpeg-source.tar.gz
+
+  licenses:
+    name: licences
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 0.9.3
+      SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-about
+        run: |
+          name=cargo-about-$VERSION-x86_64-unknown-linux-musl
+          curl -fsSL -o about.tar.gz "https://github.com/EmbarkStudios/cargo-about/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  about.tar.gz" | sha256sum --check
+          tar -xzf about.tar.gz -C "$RUNNER_TEMP" --strip-components=1
+      - name: Collect the licences of all packages
+        run: |
+          "$RUNNER_TEMP/cargo-about" generate --config packaging/about.toml --workspace --locked --fail \
+            packaging/about.hbs --output-file Rust-packages.txt
+          cp LICENSE Acidburn-LICENSE.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: licenses
+          path: |
+            Rust-packages.txt
+            Acidburn-LICENSE.txt
+
+  windows:
+    name: Windows download
+    needs: [ffmpeg, licenses]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v8
+        with:
+          name: ffmpeg
+          path: ffmpeg
+      - uses: actions/download-artifact@v8
+        with:
+          name: licenses
+          path: licenses
+      - name: Build
+        env:
+          # Otherwise it needs a Microsoft package that not every computer has.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p acidburn -p acidburn-gui
+      - name: Put the download together
+        run: |
+          mkdir -p Acidburn/licenses
+          cp target/release/acidburn.exe target/release/acidburn-gui.exe ffmpeg/*.exe Acidburn/
+          cp ffmpeg/*.txt licenses/*.txt Acidburn/licenses/
+          cat packaging/README.txt packaging/README-ffmpeg.txt > Acidburn/README.txt
+          7z a acidburn-windows.zip Acidburn
+      - name: Try it without any other FFmpeg
+        run: |
+          if command -v ffmpeg; then echo "this proves nothing"; exit 1; fi
+          export ACIDBURN_DATA_DIR="$RUNNER_TEMP/data"
+          Acidburn/acidburn.exe config --library fixtures/librivox --output "$RUNNER_TEMP/out"
+          Acidburn/acidburn.exe next "art of war" 2m
+          Acidburn/acidburn.exe next velveteen_rabbit_librivox 2m
+      - name: Run the export tests with it
+        run: |
+          # The tests themselves need more of FFmpeg than Acidburn does.
+          choco install ffmpeg -y --no-progress
+          test=$(cargo test -p acidburn-core --test export --locked --no-run --message-format=json |
+            jq -r 'select(.executable != null and .target.name == "export") | .executable')
+          cp ffmpeg/*.exe "$(dirname "$test")/"
+          cargo test -p acidburn-core --test export --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: acidburn-windows.zip
+
+  linux:
+    name: Linux download
+    needs: licenses
+    # The oldest there is, because programs do not run on systems older than this.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v8
+        with:
+          name: licenses
+          path: licenses
+      - name: Build
+        run: cargo build --release --locked -p acidburn -p acidburn-gui
+      - name: Put the download together
+        run: |
+          mkdir -p acidburn/licenses
+          cp target/release/acidburn target/release/acidburn-gui packaging/README.txt acidburn/
+          cp licenses/*.txt acidburn/licenses/
+          tar -czf acidburn-linux.tar.gz acidburn
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: acidburn-linux.tar.gz
+
+  release:
+    name: draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ffmpeg, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: files
+      - name: Make a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1
+          fi
+          (cd files && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" --draft --title "Acidburn $version" --generate-notes files/*

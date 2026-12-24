@@ -1,0 +1,14 @@
+Acidburn contains the packages below. Each licence is followed by the packages it is for,
+with the place where their source code is.
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}: {{#if crate.repository}}{{{crate.repository}}}{{else}}https://crates.io/crates/{{{crate.name}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

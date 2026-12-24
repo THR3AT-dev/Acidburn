@@ -7,7 +7,14 @@ Created in [T3 Code](https://t3.codes).
 Cuts audiobooks into workout-length MP3s and remembers your place in each book.
 Made for headphones that play plain MP3 files and forget where you were.
 
-## Setup
+## Download
+
+Get the newest version from [Releases](https://github.com/THR3AT-dev/acidburn/releases):
+
+- **Windows:** unpack the zip anywhere and start `acidburn-gui.exe`. FFmpeg is included. The program is not signed, so Windows may warn you the first time: choose **More info**, then **Run anyway**.
+- **Linux:** install FFmpeg with your package manager (see below), unpack the archive and start `acidburn-gui`.
+
+## Build it yourself
 
 You need [Rust](https://rustup.rs) and FFmpeg:
 
@@ -163,4 +170,4 @@ See [handover.md](handover.md) for the design, the current state and next steps,
 
 ## License
 
-[MIT](LICENSE). The recordings in `fixtures/librivox/` are in the public domain: see [SOURCES.md](fixtures/librivox/SOURCES.md).
+[MIT](LICENSE). The Windows download also contains [FFmpeg](https://ffmpeg.org) and [LAME](https://lame.sourceforge.io), which are separate programs under the LGPL. Their source is next to each download. The recordings in `fixtures/librivox/` are in the public domain: see [SOURCES.md](fixtures/librivox/SOURCES.md).
