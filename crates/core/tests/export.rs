@@ -479,6 +479,46 @@ fn speed_fills_the_workout_with_more_of_the_book() {
     }
 }
 
+/// At high speeds a cut may move a long way through the book. It must not pass the end.
+#[test]
+fn a_fast_split_workout_has_no_empty_or_tiny_parts() {
+    let folder = fixtures().join("The Art of War");
+    let mut source = Vec::new();
+    for name in ["01-02", "03-04", "05-06"] {
+        source.extend(decode(
+            &folder.join(format!("art_of_war_{name}_sun_tzu_64kb.mp3")),
+        ));
+    }
+    let mut setup = Setup::new(&fixtures());
+    let options = ExportOptions {
+        part_length: Some(Length::from_ms(2 * MINUTE)),
+        speed: Speed::from_percent(300).unwrap(),
+        ..ExportOptions::default()
+    };
+    // The first used to fail, because the last cut moved past the end of the chunk. In the
+    // second, the best pause for the last cut would leave a part under 30 s.
+    for (start, length) in [(0, 250_000), (7 * MINUTE, 270_000)] {
+        setup
+            .app
+            .set_position("art of war", Position::from_ms(start), |_| ())
+            .unwrap();
+        let exported = setup.next_with("art of war", length, &options).unwrap();
+        let chunk = exported.chunk;
+        assert!(chunk.files.len() > 1);
+        assert_eq!(setup.position("The Art of War"), chunk.end.as_ms());
+        let mut cut = start;
+        for file in &chunk.files {
+            let length = (decode(file).len() * 1000 / RATE) as u64;
+            assert!(length > 29_800, "{length}");
+            cut += 3 * length;
+            let loudness = relative_loudness(&source, cut);
+            // The background noise alone reaches 0.55 in places.
+            assert!(loudness < 0.6, "cut at {cut} ms: {loudness}");
+        }
+        assert!(cut.abs_diff(chunk.end.as_ms()) < 600, "{cut}");
+    }
+}
+
 #[test]
 fn rewind_repeats_the_end_of_the_last_chunk() {
     let mut setup = Setup::new(&fixtures());

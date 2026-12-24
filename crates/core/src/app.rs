@@ -2,21 +2,17 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::exporter::Export;
 use crate::ffmpeg::Tools;
 use crate::library::{self, FoundBook};
-use crate::options::{Ending, ExportOptions};
+use crate::options::ExportOptions;
+use crate::parallel::parallel;
 use crate::probe::{self, Probe};
 use crate::state::{Book, BookFile, Chunk, Settings, Store};
 use crate::time::{Length, Position};
 use crate::{Error, Result, pause, planner};
-
-/// How far a cut may move to reach a pause, in listening time.
-const PAUSE_REACH: Length = Length::from_secs(30);
 
 pub struct App {
     store: Store,
@@ -218,40 +214,18 @@ impl App {
         let durations: Vec<Length> = synced.files.iter().map(|file| file.duration).collect();
         let files: Vec<PathBuf> = synced.files.iter().map(|f| root.join(&f.path)).collect();
         let speed = options.speed;
-        let plan = planner::plan(&durations, position, speed.book_time(length))
-            .ok_or_else(|| Error::Finished(title.clone()))?;
-
-        // Moves a cut to a pause, but never by more than a quarter of what it ends.
-        let to_pause = |cut: Position, length: Length| {
-            let reach = PAUSE_REACH.min(Length::from_ms(length.as_ms() / 4));
-            let reach = speed.book_time(reach);
-            let end_of_book = Position::START + synced.total();
-            match options.ending {
-                Ending::Exact => Ok(cut),
-                Ending::Pause if end_of_book.since(cut) <= reach => Ok(end_of_book),
-                Ending::Pause => pause::near(&self.tools, &files, &durations, cut, reach),
-            }
-        };
-        let mut start = position;
-        if let Some(rewind) = options.rewind {
-            let rewind = speed.book_time(rewind);
-            start = position.back(rewind);
-            if options.ending == Ending::Pause && start > Position::START {
-                let reach = Length::from_ms(rewind.as_ms() / 2);
-                start = pause::near(&self.tools, &files, &durations, start, reach)?;
-            }
-        }
-        let end = to_pause(plan.end, length)?;
-        let mut cuts = Vec::new();
-        if let Some(part) = options.part_length {
-            let ends = planner::part_ends(start, end, speed.book_time(part));
-            let moved = parallel(&ends, |cut| to_pause(*cut, part));
-            cuts = moved.into_iter().collect::<Result<_>>()?;
-        }
-        cuts.push(end);
+        let cuts = planner::cut(
+            position,
+            synced.total(),
+            length,
+            options,
+            |target, range| pause::near(&self.tools, &files, &durations, target, range),
+        )?
+        .ok_or_else(|| Error::Finished(title.clone()))?;
+        let (start, end) = (cuts.start, cuts.end());
         let mut from = start;
         let mut parts = Vec::new();
-        for to in cuts {
+        for to in cuts.ends {
             parts.extend(planner::plan(&durations, from, to.since(from)));
             from = to;
         }
@@ -480,29 +454,6 @@ fn pick<T>(query: &str, items: Vec<T>, title: impl Fn(&T) -> &str) -> Result<T> 
     }
 }
 
-/// Runs `work` on every item using a few threads, keeping the order.
-fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::with_capacity(items.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..threads.min(items.len()) {
-            scope.spawn(|| {
-                while let Some((index, item)) = {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    items.get(index).map(|item| (index, item))
-                } {
-                    let result = work(item);
-                    results.lock().unwrap().push((index, result));
-                }
-            });
-        }
-    });
-    let mut results = results.into_inner().unwrap();
-    results.sort_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,12 +467,5 @@ mod tests {
         assert!(matches!(pick("d"), Err(Error::AmbiguousBook { .. })));
         assert!(matches!(pick("emma"), Err(Error::NoSuchBook(_))));
         assert!(matches!(pick(""), Err(Error::NoSuchBook(_))));
-    }
-
-    #[test]
-    fn parallel_keeps_order() {
-        let items: Vec<u32> = (0..100).collect();
-        assert_eq!(parallel(&items, |n| n * 2)[..3], [0, 2, 4]);
-        assert!(parallel(&[] as &[u32], |n| *n).is_empty());
     }
 }

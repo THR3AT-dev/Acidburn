@@ -1,5 +1,6 @@
 //! Finding a pause in the narration, so that chunks do not end mid-sentence.
 
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use crate::Result;
@@ -19,28 +20,32 @@ const LONG_PAUSE_SECONDS: f32 = 2.0;
 /// A pause at the edge of the search must be this much longer than one at the target.
 const DISTANCE_PENALTY_SECONDS: f32 = 0.5;
 
-/// Returns the best pause within `reach` of `target`, or `target` if there is none.
+/// Returns the best pause in `range`, preferring ones near `target`, or `target` itself if
+/// there is none.
 pub fn near(
     tools: &Tools,
     paths: &[PathBuf],
     durations: &[Length],
     target: Position,
-    reach: Length,
+    range: RangeInclusive<Position>,
 ) -> Result<Position> {
-    let start = target.back(reach);
-    let Some(window) = planner::plan(durations, start, target.since(start) + reach) else {
+    let (start, end) = range.into_inner();
+    let Some(window) = planner::plan(durations, start, end.since(start)) else {
         return Ok(target);
     };
     let mut command = tools.ffmpeg();
     ffmpeg::add_audio(&mut command, &window.segments, paths, RATE, Speed::NORMAL);
     command.args(["-f", "f32le", "-"]);
     let bytes = ffmpeg::output(command)?;
-    let samples: Vec<f32> = bytes
+    let mut samples: Vec<f32> = bytes
         .as_chunks()
         .0
         .iter()
         .map(|sample| f32::from_le_bytes(*sample))
         .collect();
+    // The window can be slightly longer than asked for, such as at the end of the book.
+    samples.truncate(end.since(start).as_ms() as usize * RATE as usize / 1000);
+    let reach = target.since(start).max(end.since(target));
     let found = best_pause(&samples, target.since(start), reach);
     Ok(found.map_or(target, |offset| start + offset))
 }

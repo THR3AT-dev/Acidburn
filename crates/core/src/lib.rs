@@ -8,6 +8,7 @@ mod exporter;
 mod ffmpeg;
 mod library;
 mod options;
+mod parallel;
 mod pause;
 mod planner;
 mod probe;
