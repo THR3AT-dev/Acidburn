@@ -77,10 +77,13 @@ enum Command {
         /// Any part of the title or of its path in the library [default: the current book]
         book: Option<String>,
     },
-    /// Put the last chunk on your headphones, replacing what `load` put there before
+    /// Empty your headphones and put the last chunk on them
     Load {
         /// Any part of the title or of its path in the library [default: the current book]
         book: Option<String>,
+        /// Also delete files that Acidburn did not put on the headphones
+        #[arg(long)]
+        delete_others: bool,
         /// Leave the headphones connected
         #[arg(long)]
         no_eject: bool,
@@ -319,10 +322,18 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             println!("{title}: back at {}", chunk.previous_position);
             println!("Run `acidburn clean` to delete files you no longer need.");
         }
-        Command::Load { book, no_eject } => {
+        Command::Load {
+            book,
+            delete_others,
+            no_eject,
+        } => {
             let cancel = CancelToken::new();
             let result = with_progress("Loading", |progress| {
-                app.load(book.as_deref(), &cancel, progress)
+                let approved = match delete_others {
+                    true => app.other_files()?,
+                    false => Vec::new(),
+                };
+                app.load(book.as_deref(), &approved, &cancel, progress)
             });
             let loaded = result.map_err(|e| -> Box<dyn StdError> {
                 match e {
@@ -333,6 +344,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
                     Error::HeadphonesNotFound => format!(
                         "{e}. If they were formatted, set them up again with `acidburn config \
                          --headphones <folder>`"
+                    )
+                    .into(),
+                    Error::OtherFiles(_) => format!(
+                        "{e}. Move them somewhere else, or delete them with `acidburn load \
+                         --delete-others`"
                     )
                     .into(),
                     Error::NoChunks(_) => {

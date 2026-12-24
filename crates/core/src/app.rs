@@ -8,8 +8,9 @@ use crate::cancel::CancelToken;
 use crate::cleaner::{self, CleanOptions, Cleaned};
 use crate::exporter::{self, Export};
 use crate::ffmpeg::Tools;
-use crate::headphones::{self, Ejected, Headphones, Loaded};
+use crate::headphones::{self, Ejected, Headphones, Loaded, OtherFile, Others};
 use crate::library::{self, FoundBook, FoundFile};
+use crate::music::{self, LoadedMusic, MusicListing};
 use crate::options::ExportOptions;
 use crate::parallel::parallel;
 use crate::probe::{self, Probe};
@@ -156,6 +157,18 @@ impl App {
         {
             std::fs::create_dir_all(dir).map_err(Error::io(dir))?;
             settings.output_dir = Some(existing_dir(dir)?);
+        }
+        if settings.music_dir != current.music_dir
+            && let Some(dir) = &settings.music_dir
+        {
+            settings.music_dir = Some(existing_dir(dir)?);
+        }
+        if settings.music_dir.is_some()
+            && [&settings.library_dir, &settings.output_dir].contains(&&settings.music_dir)
+        {
+            return Err(Error::InvalidSetting(
+                "the music folder cannot be the library or output folder".into(),
+            ));
         }
         if settings.library_dir.is_some() && settings.library_dir == settings.output_dir {
             return Err(Error::InvalidSetting(
@@ -435,9 +448,14 @@ impl App {
         };
         let folder = existing_dir(folder)?;
         let settings = self.store.settings()?;
-        if [settings.library_dir, settings.output_dir].contains(&Some(folder.clone())) {
+        let others = [
+            settings.library_dir,
+            settings.output_dir,
+            settings.music_dir,
+        ];
+        if others.contains(&Some(folder.clone())) {
             return Err(Error::InvalidSetting(
-                "the headphones cannot be the library or output folder".into(),
+                "the headphones cannot be the library, output or music folder".into(),
             ));
         }
         let headphones = headphones::set_up(&folder, self.store.random_id()?)?;
@@ -462,14 +480,37 @@ impl App {
         Ok(folder)
     }
 
-    /// Puts the last chunk of a book on the headphones, instead of what was loaded before.
-    /// Files that Acidburn did not load are left alone. `progress` receives the fraction
+    /// Looks for the headphones, and for files on them that Acidburn did not put there. Those of
+    /// the system and hidden ones do not count. [`Self::load`] and [`Self::load_music`] only
+    /// delete them if they are `approved`.
+    pub fn other_files(&mut self) -> Result<Vec<OtherFile>> {
+        let folder = self.find_headphones()?;
+        headphones::other_files(&folder, &self.kept_folders()?)
+    }
+
+    /// Folders that are never emptied, even if they are on the headphones.
+    fn kept_folders(&self) -> Result<Vec<PathBuf>> {
+        let settings = self.store.settings()?;
+        Ok([
+            settings.library_dir,
+            settings.output_dir,
+            settings.music_dir,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect())
+    }
+
+    /// Empties the headphones and puts the last chunk of a book on them. If there are other
+    /// files than those in `approved`, this fails with [`Error::OtherFiles`]. `progress` receives the fraction
     /// done, from 0 to 1.
     ///
     /// Once the copying has started, `cancel` leaves the headphones without a workout.
     pub fn load<'a>(
         &mut self,
         book: impl Into<BookRef<'a>>,
+        approved: &[OtherFile],
         cancel: &CancelToken,
         progress: impl FnMut(f64),
     ) -> Result<Loaded> {
@@ -482,7 +523,9 @@ impl App {
             .last_chunk(book.id)?
             .ok_or_else(|| Error::NoChunks(title.clone()))?;
         let folder = self.find_headphones()?;
-        let (files, removed) = headphones::load(&folder, &chunk.files, cancel, progress)?;
+        let keep = &self.kept_folders()?;
+        let others = Others { keep, approved };
+        let (files, removed) = headphones::load(&folder, &chunk.files, others, cancel, progress)?;
         Ok(Loaded {
             title,
             folder,
@@ -491,7 +534,88 @@ impl App {
         })
     }
 
-    /// Makes the headphones safe to unplug after [`Self::load`].
+    /// The playlists in [`Settings::music_dir`], without measuring their songs.
+    pub fn playlists(&self) -> Result<MusicListing> {
+        let settings = self.store.settings()?;
+        let root = settings.music_dir.ok_or(Error::NotConfigured("music"))?;
+        let others: Vec<&Path> = [&settings.library_dir, &settings.output_dir]
+            .into_iter()
+            .filter_map(|dir| dir.as_deref())
+            .collect();
+        music::playlists(&root, &others)
+    }
+
+    /// Empties the headphones and puts shuffled songs on them: enough for `length`, and one
+    /// more. `approved` is explained at [`Self::load`]. No place in any book moves. `playlist` is its path.
+    /// `progress` receives the fraction done, from 0 to 1.
+    ///
+    /// Once the copying has started, `cancel` leaves the headphones without a workout.
+    pub fn load_music(
+        &mut self,
+        playlist: &str,
+        length: Length,
+        approved: &[OtherFile],
+        cancel: &CancelToken,
+        mut progress: impl FnMut(f64),
+    ) -> Result<LoadedMusic> {
+        // Before preparing something that has nowhere to go.
+        let folder = self.find_headphones()?;
+        let keep = &self.kept_folders()?;
+        let others = Others { keep, approved };
+        headphones::check_others(&folder, others)?;
+        let settings = self.store.settings()?;
+        let root = settings.music_dir.ok_or(Error::NotConfigured("music"))?;
+        let mut playlist = self
+            .playlists()?
+            .playlists
+            .into_iter()
+            .find(|found| found.path == playlist)
+            .ok_or(Error::PlaylistMissing)?;
+        let seed = self.store.random_id()?;
+        let seed = u64::from_str_radix(&seed[..16], 16).unwrap_or_default();
+        music::shuffle(&mut playlist.songs, seed);
+
+        let songs = playlist.songs.iter().map(|song| root.join(song)).collect();
+        let filled = music::fill(songs, length, |song| {
+            music::measure(&self.tools, song, cancel)
+        })?;
+        if filled.songs.is_empty() {
+            return Err(Error::NoSongs(playlist.title));
+        }
+        // MP3s are not converted, so usually this takes no time at all.
+        let mut converting = 0.0;
+        let output_dir = settings.output_dir.as_deref();
+        let converted = music::convert(&self.tools, filled.songs, output_dir, cancel, |done| {
+            converting = 0.3;
+            progress(done * converting);
+        })?;
+        let names = music::file_names(&playlist.title, converted.songs.len());
+        let copying = |done| progress(converting + done * (1.0 - converting));
+        let (files, removed) =
+            headphones::load_as(&folder, &converted.songs, names, others, cancel, copying)
+                .map_err(|e| match e {
+                    Error::ExportGone(song) => Error::SongGone(song),
+                    Error::AlreadyOnHeadphones => Error::InvalidSetting(
+                        "this music is already on the headphones. Choose a music folder on \
+                         this computer"
+                            .into(),
+                    ),
+                    e => e,
+                })?;
+        Ok(LoadedMusic {
+            loaded: Loaded {
+                title: playlist.title,
+                folder,
+                files,
+                removed,
+            },
+            length: filled.length,
+            is_short: filled.length < length,
+            skipped: filled.skipped,
+        })
+    }
+
+    /// Makes the headphones safe to unplug after [`Self::load`] or [`Self::load_music`].
     pub fn eject(&self, loaded: &Loaded) -> Ejected {
         headphones::eject(&loaded.folder)
     }
@@ -501,7 +625,11 @@ impl App {
         let root = settings
             .library_dir
             .ok_or(Error::NotConfigured("library"))?;
-        let scan = library::scan(&root, settings.output_dir.as_deref())?;
+        let others: Vec<&Path> = [&settings.output_dir, &settings.music_dir]
+            .into_iter()
+            .filter_map(|dir| dir.as_deref())
+            .collect();
+        let scan = library::scan(&root, &others)?;
         Ok((root, scan))
     }
 
