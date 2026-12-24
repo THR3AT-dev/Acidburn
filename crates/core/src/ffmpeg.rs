@@ -26,6 +26,19 @@ const CANCEL_CHECK: Duration = Duration::from_millis(50);
 /// How long to wait for a cancelled process to be gone. It normally takes a moment.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 
+/// A command that does not open a console window when the desktop app runs it on Windows.
+fn quiet(program: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 #[derive(Debug, Clone)]
 pub struct Tools {
     ffmpeg: PathBuf,
@@ -53,13 +66,13 @@ impl Tools {
     }
 
     pub fn ffmpeg(&self) -> Command {
-        let mut command = Command::new(&self.ffmpeg);
+        let mut command = quiet(&self.ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"]);
         command
     }
 
     pub fn ffprobe(&self) -> Command {
-        let mut command = Command::new(&self.ffprobe);
+        let mut command = quiet(&self.ffprobe);
         command.args(["-hide_banner", "-v", "error"]);
         command
     }
@@ -222,15 +235,10 @@ fn stop(child: &mut Child) {
     // The `ffmpeg.exe` of some package managers, such as Chocolatey, only starts the real one,
     // which would run on. This has to come first, while the launcher still links the two.
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .output();
-    }
+    let _ = quiet(Path::new("taskkill"))
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .output();
     let _ = child.kill();
     let _ = child.wait();
 }

@@ -65,6 +65,9 @@ pub struct BookStatus {
     pub moved: bool,
     /// It is the book that [`App`] uses when none is given.
     pub is_current: bool,
+    /// The last workout that was not undone, which [`App::listened`], [`App::undo`] and
+    /// [`App::load`] are about.
+    pub last_chunk: Option<Chunk>,
 }
 
 impl BookStatus {
@@ -192,9 +195,8 @@ impl App {
         let titles = self.titles(&scan.books)?;
         // Looked up now, because following a moved book can also change its ID.
         let current = self.store.current_book()?.map(|book| book.id);
-        listing.books = books
-            .into_iter()
-            .map(|synced| BookStatus {
+        for synced in books {
+            listing.books.push(BookStatus {
                 id: synced.book.id,
                 total: synced.total(),
                 title: titles[&synced.book.path].clone(),
@@ -203,8 +205,9 @@ impl App {
                 files_changed: synced.book.files_changed,
                 moved: synced.moved,
                 is_current: current == Some(synced.book.id),
-            })
-            .collect();
+                last_chunk: self.store.last_chunk(synced.book.id)?,
+            });
+        }
         listing
             .books
             .sort_by(|a, b| library::natural_cmp(&a.title, &b.title));
@@ -265,6 +268,7 @@ impl App {
             files_changed: false,
             moved: synced.moved,
             is_current: true,
+            last_chunk: self.store.last_chunk(synced.book.id)?,
         })
     }
 
@@ -440,26 +444,45 @@ impl App {
         self.store.save_headphones(Some(&headphones))
     }
 
-    /// Puts the last chunk of a book on the headphones, instead of what was loaded before.
-    /// Files that Acidburn did not load are left alone. `progress` receives the fraction
-    /// done, from 0 to 1.
-    pub fn load<'a>(
-        &mut self,
-        book: impl Into<BookRef<'a>>,
-        progress: impl FnMut(f64),
-    ) -> Result<Loaded> {
+    /// Whether the headphones are where they were last seen. Quick enough to ask every few
+    /// seconds, but only [`Self::find_headphones`] notices them in another place.
+    pub fn headphones_in_place(&self) -> Result<bool> {
+        let headphones = self.store.headphones()?;
+        Ok(headphones.is_some_and(|headphones| headphones::are_in_place(&headphones)))
+    }
+
+    /// Looks for the headphones on every drive, and returns their folder.
+    pub fn find_headphones(&mut self) -> Result<PathBuf> {
         let mut headphones = self.store.headphones()?.ok_or(Error::NoHeadphones)?;
-        let (title, book) = self.find_saved(book.into())?;
-        let chunk = self
-            .store
-            .last_chunk(book.id)?
-            .ok_or_else(|| Error::NoChunks(title.clone()))?;
         let folder = headphones::locate(&headphones, &headphones::drives())?;
         if folder != headphones.folder {
             headphones.folder.clone_from(&folder);
             self.store.save_headphones(Some(&headphones))?;
         }
-        let (files, removed) = headphones::load(&folder, &chunk.files, progress)?;
+        Ok(folder)
+    }
+
+    /// Puts the last chunk of a book on the headphones, instead of what was loaded before.
+    /// Files that Acidburn did not load are left alone. `progress` receives the fraction
+    /// done, from 0 to 1.
+    ///
+    /// Once the copying has started, `cancel` leaves the headphones without a workout.
+    pub fn load<'a>(
+        &mut self,
+        book: impl Into<BookRef<'a>>,
+        cancel: &CancelToken,
+        progress: impl FnMut(f64),
+    ) -> Result<Loaded> {
+        if self.store.headphones()?.is_none() {
+            return Err(Error::NoHeadphones);
+        }
+        let (title, book) = self.find_saved(book.into())?;
+        let chunk = self
+            .store
+            .last_chunk(book.id)?
+            .ok_or_else(|| Error::NoChunks(title.clone()))?;
+        let folder = self.find_headphones()?;
+        let (files, removed) = headphones::load(&folder, &chunk.files, cancel, progress)?;
         Ok(Loaded {
             title,
             folder,
