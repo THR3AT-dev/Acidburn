@@ -135,7 +135,8 @@ jobs:
       - name: Put the download together
         run: |
           mkdir -p acidburn/licenses
-          cp target/release/acidburn target/release/acidburn-gui packaging/README.txt acidburn/
+          cp target/release/acidburn target/release/acidburn-gui acidburn/
+          cat packaging/README.txt packaging/README-linux.txt > acidburn/README.txt
           cp licenses/*.txt acidburn/licenses/
           tar -czf acidburn-linux.tar.gz acidburn
       - uses: actions/upload-artifact@v7

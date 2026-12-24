@@ -9,21 +9,35 @@ Made for headphones that play plain MP3 files and forget where you were.
 
 ## Download
 
-Get the newest version from [Releases](https://github.com/THR3AT-dev/acidburn/releases):
+Get the newest version from [Releases](https://github.com/THR3AT-dev/acidburn/releases). Then see [how to use it](#the-window).
 
-- **Windows:** unpack the zip anywhere and start `acidburn-gui.exe`. FFmpeg is included. The program is not signed, so Windows may warn you the first time: choose **More info**, then **Run anyway**.
-- **Linux:** install FFmpeg with your package manager (see below), unpack the archive and start `acidburn-gui`.
+### Windows
+
+1. Unpack `acidburn-windows.zip` anywhere, and keep its files together. FFmpeg is included.
+2. Start `acidburn-gui.exe`. It is not signed, so Windows may warn you the first time: choose **More info**, then **Run anyway**.
+
+### Linux
+
+1. Install FFmpeg, which Acidburn needs to read and make audio files:
+
+   | System | Command |
+   |---|---|
+   | Arch / Omarchy | `sudo pacman -S ffmpeg` |
+   | Debian / Ubuntu / Mint | `sudo apt install ffmpeg` |
+
+   On others, look for `ffmpeg` in the package manager. `ffmpeg -version` shows whether it is installed.
+2. Unpack the download and start the window, from the folder it is in:
+
+   ```sh
+   tar -xzf acidburn-linux.tar.gz
+   ./acidburn/acidburn-gui
+   ```
+
+The command line is `acidburn` in the same folder.
 
 ## Build it yourself
 
-You need [Rust](https://rustup.rs) and FFmpeg:
-
-| System | Install FFmpeg |
-|---|---|
-| Windows | `winget install Gyan.FFmpeg` |
-| Arch / Omarchy | `sudo pacman -S ffmpeg` |
-| Debian / Ubuntu | `sudo apt install ffmpeg` |
-| macOS (untested) | `brew install ffmpeg` |
+You need [Rust](https://rustup.rs) and FFmpeg. On Linux, install FFmpeg [as above](#linux). On Windows, use `winget install Gyan.FFmpeg`, and on macOS (untested) `brew install ffmpeg`.
 
 Then, from this folder:
 
@@ -34,14 +48,19 @@ cargo install --path crates/cli   # the command line, if you want it too
 
 ## The window
 
-Start `acidburn-gui`. The first time, it asks for:
+1. Plug in your headphones and start Acidburn. The first time, it asks for the folders below.
+2. Choose a book, and a length with the slider.
+3. Click **Send to Headphones**, and wait until it says that it is ready.
+4. Unplug them and go. Next time, the book goes on where this workout ended.
+
+The folders are:
 
 - **Audiobooks:** the folder with your books.
 - **Workouts:** where the files for your headphones are made.
 - **Music:** a folder with your music, if you want that too. You can also add it later.
 - **Headphones:** the drive they show up as when plugged in. You can also add them later.
 
-After that, choose a book and a length, and click **Send to Headphones**. It makes the next part, copies it, checks the copy and ejects the headphones. On Windows, eject them yourself.
+**Send to Headphones** makes the next part, copies it, checks the copy and ejects the headphones. On Windows, eject them yourself.
 
 The headphones are emptied each time, so only the new workout is on them. If they have files that Acidburn did not put there, it shows them and asks before deleting them. Hidden files and those of the system, such as `System Volume Information`, always stay.
 
