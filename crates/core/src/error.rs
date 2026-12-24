@@ -1,0 +1,71 @@
+use std::path::{Path, PathBuf};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    InvalidTime(String),
+    #[error("{0}")]
+    InvalidSetting(String),
+    #[error("no {0} folder is set. Run: acidburn config --library <folder> --output <folder>")]
+    NotConfigured(&'static str),
+    #[error("no book matches \"{0}\". Run `acidburn list` to see your books")]
+    NoSuchBook(String),
+    #[error("\"{query}\" matches more than one book: {}", titles.join("; "))]
+    AmbiguousBook { query: String, titles: Vec<String> },
+    #[error("\"{0}\" is finished. Use `acidburn set` to go back")]
+    Finished(String),
+    #[error("{position} is past the end of the book, which is {length} long")]
+    PastEnd { position: String, length: String },
+    #[error("nothing has been exported from \"{0}\" yet")]
+    NoChunks(String),
+    #[error("the last chunk is only {0} long")]
+    LongerThanChunk(String),
+    #[error(
+        "the files of \"{title}\" have changed, so your saved place ({position}) may now point \
+         somewhere else. Nothing was exported. Check it with `acidburn list`, correct it with \
+         `acidburn set` if needed, then try again"
+    )]
+    FilesChanged { title: String, position: String },
+    #[error(
+        "the position of this book changed while the chunk was being made, so your place was \
+         not updated"
+    )]
+    PositionConflict,
+    #[error("could not run {program}: {source}.\n{}", crate::ffmpeg::INSTALL_HELP)]
+    FfmpegMissing {
+        program: String,
+        source: std::io::Error,
+    },
+    #[error(
+        "this ffmpeg cannot create MP3 files (it was built without libmp3lame).\n{}",
+        crate::ffmpeg::INSTALL_HELP
+    )]
+    NoMp3Encoder,
+    #[error("ffmpeg failed: {0}")]
+    Ffmpeg(String),
+    #[error("could not read the audio in {}: {reason}", path.display())]
+    Unreadable { path: PathBuf, reason: String },
+    #[error("the exported file is {actual} long instead of {expected}, so it was discarded")]
+    WrongLength { expected: String, actual: String },
+    #[error("the saved data was written by a newer version of Acidburn (format {0})")]
+    NewerDatabase(i64),
+    #[error("problem with the saved data: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl Error {
+    /// Adapter for `map_err` that records which path an I/O error came from.
+    pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
+        move |source| Self::Io {
+            path: path.to_owned(),
+            source,
+        }
+    }
+}

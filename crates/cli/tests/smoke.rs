@@ -1,16 +1,63 @@
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn acidburn(data: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_acidburn"))
+        .env("ACIDBURN_DATA_DIR", data)
+        .args(args)
+        .output()
+        .expect("acidburn should start")
+}
+
+fn stdout(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
 
 #[test]
 fn prints_its_version() {
-    let output = Command::new(env!("CARGO_BIN_EXE_acidburn"))
-        .arg("--version")
-        .output()
-        .expect("acidburn should start");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("version should be UTF-8");
+    let dir = tempfile::tempdir().unwrap();
+    let output = acidburn(dir.path(), &["--version"]);
     assert_eq!(
-        stdout.trim(),
+        stdout(&output).trim(),
         format!("acidburn {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[test]
+fn explains_what_to_do_before_it_is_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = acidburn(dir.path(), &["list"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("acidburn config --library"));
+}
+
+#[test]
+fn remembers_the_place_between_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let out = dir.path().join("out");
+    let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/librivox");
+    let run = |args: &[&str]| stdout(&acidburn(&data, args));
+
+    run(&[
+        "config",
+        "--library",
+        library.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    run(&["set", "art of war", "1h"]);
+    run(&["next", "art of war", "5m"]);
+    assert!(run(&["next", "velveteen_rabbit_librivox", "2"]).contains("0:00:00 to 0:02:00"));
+    assert!(run(&["next", "art of war", "2m"]).contains("1:05:00 to 1:07:00"));
+    assert!(
+        out.join("The Art of War - 002 - 01h05m00s-01h07m00s.mp3")
+            .is_file()
+    );
+    assert!(run(&["list"]).contains("at 1:07:00 of 1:12:17"));
 }

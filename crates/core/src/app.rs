@@ -1,0 +1,424 @@
+//! The operations a user interface offers.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
+
+use crate::exporter::Export;
+use crate::ffmpeg::Tools;
+use crate::library::{self, FoundBook};
+use crate::probe::{self, Probe};
+use crate::state::{Book, BookFile, Chunk, Settings, Store};
+use crate::time::clock;
+use crate::{Error, Result, planner};
+
+pub struct App {
+    store: Store,
+    tools: Tools,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookStatus {
+    pub title: String,
+    pub position_ms: u64,
+    pub total_ms: u64,
+    /// File names, in listening order.
+    pub files: Vec<String>,
+    /// The files changed since last time, so the position may be off.
+    pub files_changed: bool,
+}
+
+impl BookStatus {
+    pub fn is_finished(&self) -> bool {
+        planner::is_finished(self.position_ms, self.total_ms)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub books: Vec<BookStatus>,
+    /// Books with a saved place whose files are not in the library: title and position.
+    pub missing: Vec<(String, u64)>,
+    /// Things that could not be used, with the reason.
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exported {
+    pub title: String,
+    pub chunk: Chunk,
+    pub total_ms: u64,
+}
+
+struct Synced {
+    book: Book,
+    files: Vec<BookFile>,
+    changed: bool,
+}
+
+impl Synced {
+    fn total_ms(&self) -> u64 {
+        self.files.iter().map(|file| file.duration_ms).sum()
+    }
+}
+
+impl App {
+    /// Opens the saved data in `data_dir`, or in the usual place for this system.
+    pub fn open(data_dir: Option<PathBuf>) -> Result<Self> {
+        let dir = data_dir
+            .or_else(|| {
+                directories::ProjectDirs::from("", "", "acidburn")
+                    .map(|dirs| dirs.data_dir().to_owned())
+            })
+            .ok_or_else(|| {
+                Error::InvalidSetting(
+                    "could not find your home folder; set ACIDBURN_DATA_DIR".into(),
+                )
+            })?;
+        Ok(Self {
+            store: Store::open(&dir.join("acidburn.db"))?,
+            tools: Tools::locate(),
+        })
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        self.store.settings()
+    }
+
+    /// Changes the given folders and leaves the others as they were.
+    pub fn configure(&mut self, library: Option<&Path>, output: Option<&Path>) -> Result<Settings> {
+        let mut settings = self.store.settings()?;
+        if let Some(dir) = library {
+            settings.library_dir = Some(existing_dir(dir)?);
+        }
+        if let Some(dir) = output {
+            std::fs::create_dir_all(dir).map_err(Error::io(dir))?;
+            settings.output_dir = Some(existing_dir(dir)?);
+        }
+        if settings.library_dir.is_some() && settings.library_dir == settings.output_dir {
+            return Err(Error::InvalidSetting(
+                "the library and output folders must be different, or exported chunks would \
+                 show up as books"
+                    .into(),
+            ));
+        }
+        self.store.save_settings(&settings)?;
+        Ok(settings)
+    }
+
+    /// Lists every book, measuring any that are new or changed.
+    /// `measuring` is called with the title of each book that needs it.
+    pub fn list(&mut self, mut measuring: impl FnMut(&str)) -> Result<Listing> {
+        let (root, scan) = self.scan()?;
+        let mut listing = Listing {
+            problems: scan.skipped,
+            ..Listing::default()
+        };
+        for found in &scan.books {
+            match self.sync(&root, found, &mut measuring) {
+                Ok(synced) => listing.books.push(BookStatus {
+                    total_ms: synced.total_ms(),
+                    title: synced.book.title,
+                    position_ms: synced.book.position_ms,
+                    files: synced.files.into_iter().map(|file| file.path).collect(),
+                    files_changed: synced.changed,
+                }),
+                Err(e @ Error::Unreadable { .. }) => {
+                    listing.problems.push(format!("{}: {e}", found.title));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        listing.missing = self
+            .store
+            .books()?
+            .into_iter()
+            .filter(|book| book.position_ms > 0)
+            .filter(|book| scan.books.iter().all(|found| found.path != book.path))
+            .map(|book| (book.title, book.position_ms))
+            .collect();
+        Ok(listing)
+    }
+
+    pub fn set_position(
+        &mut self,
+        query: &str,
+        position_ms: u64,
+        mut measuring: impl FnMut(&str),
+    ) -> Result<BookStatus> {
+        let (root, found) = self.find(query)?;
+        let synced = self.sync(&root, &found, &mut measuring)?;
+        let total_ms = synced.total_ms();
+        if position_ms > total_ms {
+            return Err(Error::PastEnd {
+                position: clock(position_ms),
+                length: clock(total_ms),
+            });
+        }
+        self.store.set_position(synced.book.id, position_ms)?;
+        Ok(BookStatus {
+            title: synced.book.title,
+            position_ms,
+            total_ms,
+            files: synced.files.into_iter().map(|file| file.path).collect(),
+            files_changed: false,
+        })
+    }
+
+    /// Exports the next `length_ms` of a book and moves its position to the end of it.
+    /// `progress` receives the fraction done, from 0 to 1.
+    pub fn export_next(
+        &mut self,
+        query: &str,
+        length_ms: u64,
+        mut measuring: impl FnMut(&str),
+        mut progress: impl FnMut(f64),
+    ) -> Result<Exported> {
+        let output_dir = self
+            .store
+            .settings()?
+            .output_dir
+            .ok_or(Error::NotConfigured("output"))?;
+        let (root, found) = self.find(query)?;
+        let synced = self.sync(&root, &found, &mut measuring)?;
+        let title = synced.book.title.clone();
+        let position_ms = synced.book.position_ms;
+        if synced.changed && position_ms > 0 {
+            return Err(Error::FilesChanged {
+                title,
+                position: clock(position_ms),
+            });
+        }
+
+        let durations: Vec<u64> = synced.files.iter().map(|file| file.duration_ms).collect();
+        let plan = planner::plan(&durations, position_ms, length_ms)
+            .ok_or_else(|| Error::Finished(title.clone()))?;
+        let number = self
+            .store
+            .last_chunk(synced.book.id)?
+            .map_or(1, |chunk| chunk.number + 1);
+        let files: Vec<PathBuf> = synced.files.iter().map(|f| root.join(&f.path)).collect();
+        let chunk_ms = plan.end_ms - plan.start_ms;
+        let output_path = Export {
+            tools: &self.tools,
+            title: &title,
+            number,
+            plan: &plan,
+            files: &files,
+            output_dir: &output_dir,
+        }
+        .run(|done| progress((done as f64 / chunk_ms as f64).min(1.0)))?;
+
+        let chunk = Chunk {
+            number,
+            start_ms: plan.start_ms,
+            end_ms: plan.end_ms,
+            previous_position_ms: position_ms,
+            output_path,
+        };
+        self.store.record_chunk(synced.book.id, &chunk)?;
+        Ok(Exported {
+            title,
+            chunk,
+            total_ms: synced.total_ms(),
+        })
+    }
+
+    /// Records that only the first `heard_ms` of the last chunk was heard.
+    /// Returns the title and the new position.
+    pub fn listened(&mut self, query: &str, heard_ms: u64) -> Result<(String, u64)> {
+        let book = self.find_saved(query)?;
+        let chunk = self
+            .store
+            .last_chunk(book.id)?
+            .ok_or_else(|| Error::NoChunks(book.title.clone()))?;
+        let length_ms = chunk.end_ms - chunk.start_ms;
+        if heard_ms > length_ms {
+            return Err(Error::LongerThanChunk(clock(length_ms)));
+        }
+        let position_ms = chunk.start_ms + heard_ms;
+        self.store.set_position(book.id, position_ms)?;
+        Ok((book.title, position_ms))
+    }
+
+    /// Goes back to before the last chunk. Its MP3 is left alone.
+    pub fn undo(&mut self, query: &str) -> Result<(String, Chunk)> {
+        let book = self.find_saved(query)?;
+        match self.store.undo(book.id)? {
+            Some(chunk) => Ok((book.title, chunk)),
+            None => Err(Error::NoChunks(book.title)),
+        }
+    }
+
+    fn scan(&self) -> Result<(PathBuf, library::Scan)> {
+        let settings = self.store.settings()?;
+        let root = settings
+            .library_dir
+            .ok_or(Error::NotConfigured("library"))?;
+        let scan = library::scan(&root, settings.output_dir.as_deref())?;
+        Ok((root, scan))
+    }
+
+    fn find(&self, query: &str) -> Result<(PathBuf, FoundBook)> {
+        let (root, scan) = self.scan()?;
+        Ok((root, pick(query, scan.books, |book| &book.title)?))
+    }
+
+    fn find_saved(&self, query: &str) -> Result<Book> {
+        pick(query, self.store.books()?, |book| &book.title)
+    }
+
+    /// Brings the stored file list up to date, measuring only what changed.
+    fn sync(
+        &mut self,
+        root: &Path,
+        found: &FoundBook,
+        measuring: &mut impl FnMut(&str),
+    ) -> Result<Synced> {
+        let book = self.store.book(&found.path, &found.title)?;
+        let stored = self.store.files(book.id)?;
+        let known: HashMap<&str, &BookFile> = stored
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+
+        let mut current = Vec::new();
+        for path in &found.files {
+            let absolute = root.join(path);
+            let metadata = std::fs::metadata(&absolute).map_err(Error::io(&absolute))?;
+            let modified_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |age| age.as_millis() as i64);
+            let duration_ms = known
+                .get(path.as_str())
+                .filter(|k| k.size_bytes == metadata.len() && k.modified_ms == modified_ms)
+                .map(|k| k.duration_ms);
+            current.push((path, metadata.len(), modified_ms, duration_ms));
+        }
+        if current.len() == stored.len() && current.iter().all(|file| file.3.is_some()) {
+            return Ok(Synced {
+                book,
+                files: stored,
+                changed: false,
+            });
+        }
+
+        measuring(&found.title);
+        let probes = parallel(&current, |(path, _, _, duration_ms)| {
+            probe::probe(&self.tools, &root.join(path), *duration_ms)
+        });
+        let mut files: Vec<(String, Probe, (u64, i64))> = Vec::new();
+        for ((path, size, modified, _), probe) in current.into_iter().zip(probes) {
+            files.push((path.clone(), probe?, (size, modified)));
+        }
+        library::sort_files(&mut files);
+        let files: Vec<BookFile> = files
+            .into_iter()
+            .map(|(path, probe, (size_bytes, modified_ms))| BookFile {
+                path,
+                size_bytes,
+                modified_ms,
+                duration_ms: probe.duration_ms,
+            })
+            .collect();
+        // A new date alone, such as after copying, does not move the saved place.
+        let layout = |files: &[BookFile]| -> Vec<(String, u64)> {
+            files
+                .iter()
+                .map(|f| (f.path.clone(), f.duration_ms))
+                .collect()
+        };
+        let changed = !stored.is_empty() && layout(&stored) != layout(&files);
+        self.store.replace_files(book.id, &files)?;
+        Ok(Synced {
+            book,
+            files,
+            changed,
+        })
+    }
+}
+
+fn existing_dir(dir: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(dir).map_err(Error::io(dir))?;
+    if !absolute.is_dir() {
+        return Err(Error::InvalidSetting(format!(
+            "{} is not a folder",
+            absolute.display()
+        )));
+    }
+    // Rebuilding from components drops trailing slashes, so folders compare equal.
+    Ok(absolute.components().collect())
+}
+
+/// Picks the item whose title equals the query, or else the only one containing it.
+fn pick<T>(query: &str, items: Vec<T>, title: impl Fn(&T) -> &str) -> Result<T> {
+    let wanted = query.trim().to_lowercase();
+    let (mut exact, mut partial) = (Vec::new(), Vec::new());
+    for item in items {
+        let title = title(&item).to_lowercase();
+        if title == wanted {
+            exact.push(item);
+        } else if !wanted.is_empty() && title.contains(&wanted) {
+            partial.push(item);
+        }
+    }
+    let mut matches = if exact.is_empty() { partial } else { exact };
+    match matches.len() {
+        0 => Err(Error::NoSuchBook(query.into())),
+        1 => Ok(matches.remove(0)),
+        _ => Err(Error::AmbiguousBook {
+            query: query.into(),
+            titles: matches.iter().map(|item| title(item).to_owned()).collect(),
+        }),
+    }
+}
+
+/// Runs `work` on every item using a few threads, keeping the order.
+fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(items.len()) {
+            scope.spawn(|| {
+                while let Some((index, item)) = {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    items.get(index).map(|item| (index, item))
+                } {
+                    let result = work(item);
+                    results.lock().unwrap().push((index, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_books_by_part_of_the_title() {
+        let books = || vec!["Dune", "Dune Messiah", "Dracula"];
+        let pick = |query| pick(query, books(), |title| title);
+        assert_eq!(pick("dune").unwrap(), "Dune");
+        assert_eq!(pick("mess").unwrap(), "Dune Messiah");
+        assert!(matches!(pick("d"), Err(Error::AmbiguousBook { .. })));
+        assert!(matches!(pick("emma"), Err(Error::NoSuchBook(_))));
+        assert!(matches!(pick(""), Err(Error::NoSuchBook(_))));
+    }
+
+    #[test]
+    fn parallel_keeps_order() {
+        let items: Vec<u32> = (0..100).collect();
+        assert_eq!(parallel(&items, |n| n * 2)[..3], [0, 2, 4]);
+        assert!(parallel(&[] as &[u32], |n| *n).is_empty());
+    }
+}
