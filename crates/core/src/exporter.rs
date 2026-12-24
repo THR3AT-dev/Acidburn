@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::cancel::CancelToken;
 use crate::ffmpeg::{self, Tools};
 use crate::options::Speed;
 use crate::planner::Plan;
@@ -28,12 +29,14 @@ pub struct Export<'a> {
     pub files: &'a [PathBuf],
     pub output_dir: &'a Path,
     pub speed: Speed,
+    pub cancel: &'a CancelToken,
 }
 
 impl Export<'_> {
     /// Writes the chunk and returns its files, in order. `progress` receives the
     /// listening time written so far. The files only appear under their
-    /// final names once all of them are complete and have been checked.
+    /// final names once all of them are complete and have been checked. After that, it is too
+    /// late to cancel.
     pub fn run(&self, mut progress: impl FnMut(Length)) -> Result<Vec<PathBuf>> {
         fs::create_dir_all(self.output_dir).map_err(Error::io(self.output_dir))?;
         remove_abandoned(self.output_dir);
@@ -48,7 +51,7 @@ impl Export<'_> {
         for (index, part) in self.parts.iter().enumerate() {
             let temp = temp_dir.0.join(format!("{index}.mp3"));
             let command = self.command(index, &temp);
-            ffmpeg::run_with_progress(command, |written| progress(done + written))?;
+            ffmpeg::run_with_progress(command, self.cancel, |written| progress(done + written))?;
             self.check_length(part, &temp)?;
             // Make sure the audio is on disk before the saved position moves past it.
             fs::File::options()
@@ -60,6 +63,7 @@ impl Export<'_> {
             done = done + self.speed.listening_time(part.end.since(part.start));
         }
 
+        self.cancel.check()?;
         let mut paths = Vec::new();
         for (index, temp) in finished.iter().enumerate() {
             let path = self.output_dir.join(self.file_name(index));
@@ -108,7 +112,7 @@ impl Export<'_> {
 
     fn check_length(&self, part: &Plan, path: &Path) -> Result<()> {
         let expected = self.speed.listening_time(part.end.since(part.start));
-        let actual = probe::scan(self.tools, path)?;
+        let actual = probe::scan(self.tools, path, self.cancel)?;
         // Each file read to its end can differ from its measured length by a few frames.
         let tolerance = Length::from_ms(250 + 100 * part.segments.len() as u64);
         if actual.abs_diff(expected) > tolerance {

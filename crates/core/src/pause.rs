@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use crate::Result;
+use crate::cancel::CancelToken;
 use crate::ffmpeg::{self, Tools};
 use crate::options::Speed;
 use crate::planner;
@@ -28,6 +29,7 @@ pub fn near(
     durations: &[Length],
     target: Position,
     range: RangeInclusive<Position>,
+    cancel: &CancelToken,
 ) -> Result<Position> {
     let (start, end) = range.into_inner();
     let Some(window) = planner::plan(durations, start, end.since(start)) else {
@@ -36,7 +38,7 @@ pub fn near(
     let mut command = tools.ffmpeg();
     ffmpeg::add_audio(&mut command, &window.segments, paths, RATE, Speed::NORMAL);
     command.args(["-f", "f32le", "-"]);
-    let bytes = ffmpeg::output(command)?;
+    let bytes = ffmpeg::output(command, cancel)?;
     let mut samples: Vec<f32> = bytes
         .as_chunks()
         .0
