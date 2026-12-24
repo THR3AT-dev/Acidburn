@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::ffmpeg::{self, Tools};
+use crate::options::Speed;
 use crate::planner::Plan;
 use crate::probe;
 use crate::time::{Length, file_name_time};
@@ -23,10 +24,12 @@ pub struct Export<'a> {
     /// Every file of the book, as absolute paths.
     pub files: &'a [PathBuf],
     pub output_dir: &'a Path,
+    pub speed: Speed,
 }
 
 impl Export<'_> {
-    /// Writes the chunk and returns its files, in order. They only appear under their
+    /// Writes the chunk and returns its files, in order. `progress` receives the
+    /// listening time written so far. The files only appear under their
     /// final names once all of them are complete and have been checked.
     pub fn run(&self, mut progress: impl FnMut(Length)) -> Result<Vec<PathBuf>> {
         fs::create_dir_all(self.output_dir).map_err(Error::io(self.output_dir))?;
@@ -47,7 +50,7 @@ impl Export<'_> {
                 .and_then(|file| file.sync_all())
                 .map_err(Error::io(&temp.0))?;
             finished.push(temp);
-            done = done + part.end.since(part.start);
+            done = done + self.speed.listening_time(part.end.since(part.start));
         }
 
         let mut paths = Vec::new();
@@ -68,30 +71,13 @@ impl Export<'_> {
     fn command(&self, index: usize, output: &Path) -> std::process::Command {
         let mut command = self.tools.ffmpeg();
         command.args(["-progress", "pipe:1", "-y"]);
-        let segments = &self.parts[index].segments;
-        for segment in segments {
-            // Before -i, so ffmpeg jumps there instead of decoding everything up to it.
-            command.args(["-ss", &segment.offset.ffmpeg_seconds()]);
-            if let Some(length) = segment.length {
-                command.args(["-t", &length.ffmpeg_seconds()]);
-            }
-            command.arg("-i").arg(&self.files[segment.file]);
-        }
-
-        // Give every part the same format first: files within a book can differ.
-        // Some files also have many tiny holes. `async` fills them with silence, so that
-        // the audio does not run ahead of the saved positions.
-        let count = segments.len();
-        let mut filter = String::new();
-        for i in 0..count {
-            filter += &format!(
-                "[{i}:a:0]aresample=44100:async=1:min_hard_comp=0.03,aformat=sample_fmts=fltp:channel_layouts=mono[a{i}];"
-            );
-        }
-        for i in 0..count {
-            filter += &format!("[a{i}]");
-        }
-        filter += &format!("concat=n={count}:v=0:a=1[out]");
+        ffmpeg::add_audio(
+            &mut command,
+            &self.parts[index].segments,
+            self.files,
+            44_100,
+            self.speed,
+        );
 
         // Players that ignore file names sort by disc and track.
         let (number, count) = (self.number, self.parts.len());
@@ -103,7 +89,6 @@ impl Export<'_> {
             command.args(["-metadata", &format!("disc={number}")]);
         }
         command
-            .args(["-filter_complex", &filter, "-map", "[out]"])
             .args(["-map_metadata", "-1", "-map_chapters", "-1"])
             .args(["-c:a", "libmp3lame", "-b:a", "64k", "-id3v2_version", "3"])
             .args(["-metadata", &format!("title={title}")])
@@ -115,7 +100,7 @@ impl Export<'_> {
     }
 
     fn check_length(&self, part: &Plan, path: &Path) -> Result<()> {
-        let expected = part.end.since(part.start);
+        let expected = self.speed.listening_time(part.end.since(part.start));
         let actual = probe::scan(self.tools, path)?;
         // Each file read to its end can differ from its measured length by a few frames.
         let tolerance = Length::from_ms(250 + 100 * part.segments.len() as u64);

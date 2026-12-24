@@ -7,6 +7,8 @@ mod error;
 mod exporter;
 mod ffmpeg;
 mod library;
+mod options;
+mod pause;
 mod planner;
 mod probe;
 mod state;
@@ -14,6 +16,7 @@ mod time;
 
 pub use app::{App, BookStatus, Exported, Listing};
 pub use error::{Error, Result};
+pub use options::{Ending, ExportOptions, Speed};
 pub use state::{Chunk, Settings};
 pub use time::{Length, Position};
 

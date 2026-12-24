@@ -51,6 +51,8 @@ fn remembers_the_place_between_runs() {
         "--output",
         out.to_str().unwrap(),
     ]);
+    assert!(run(&["config"]).contains("at a pause"));
+    assert!(run(&["config", "--end", "exact"]).contains("exactly on time"));
     run(&["set", "art of war", "1h"]);
     run(&["next", "art of war", "5m"]);
     assert!(run(&["next", "velveteen_rabbit_librivox", "2"]).contains("0:00:00 to 0:02:00"));
@@ -63,7 +65,7 @@ fn remembers_the_place_between_runs() {
 
     // Splitting is a setting that one workout can override.
     let created = |text: String| text.matches("Created").count();
-    assert!(run(&["config", "--split", "1m"]).contains("files of 0:01:00"));
+    assert!(run(&["config", "--split", "1m"]).contains("Split:   0:01:00"));
     assert_eq!(created(run(&["next", "art of war", "2m"])), 2);
     assert_eq!(
         created(run(&["next", "art of war", "2m", "--split", "off"])),

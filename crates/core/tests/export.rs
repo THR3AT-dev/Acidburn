@@ -3,12 +3,22 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use acidburn_core::{App, Error, Exported, Length, Position, Settings};
+use acidburn_core::{
+    App, Ending, Error, ExportOptions, Exported, Length, Position, Settings, Speed,
+};
 use tempfile::TempDir;
 
 const MINUTE: u64 = 60_000;
 /// Sample rate for comparisons.
 const RATE: usize = 8_000;
+
+/// Most tests need to know exactly where chunks end.
+const EXACT: ExportOptions = ExportOptions {
+    part_length: None,
+    ending: Ending::Exact,
+    rewind: None,
+    speed: Speed::NORMAL,
+};
 
 struct Setup {
     dir: TempDir,
@@ -22,15 +32,24 @@ impl Setup {
         app.save_settings(Settings {
             library_dir: Some(library.into()),
             output_dir: Some(dir.path().join("out")),
-            part_length: None,
+            export: ExportOptions::default(),
         })
         .unwrap();
         Self { dir, app }
     }
 
     fn next(&mut self, book: &str, ms: u64) -> Result<Exported, Error> {
+        self.next_with(book, ms, &EXACT)
+    }
+
+    fn next_with(
+        &mut self,
+        book: &str,
+        ms: u64,
+        options: &ExportOptions,
+    ) -> Result<Exported, Error> {
         self.app
-            .export_next(book, Length::from_ms(ms), None, |_| (), |_| ())
+            .export_next(book, Length::from_ms(ms), options, |_| (), |_| ())
     }
 
     fn position(&mut self, title: &str) -> u64 {
@@ -339,7 +358,10 @@ fn a_split_workout_plays_like_one_file() {
         .export_next(
             "art of war",
             Length::from_ms(3 * MINUTE + 40_000),
-            Some(Length::from_ms(MINUTE)),
+            &ExportOptions {
+                part_length: Some(Length::from_ms(MINUTE)),
+                ..EXACT
+            },
             |_| (),
             |done| progress.push(done),
         )
@@ -365,4 +387,159 @@ fn a_split_workout_plays_like_one_file() {
         assert_same_audio(&part, 500, &source, from + 500);
         assert_same_audio(&part, length - 3_500, &source, from + length - 3_500);
     }
+}
+
+/// How loud the 200 ms around a moment are, compared with the whole minute around it.
+fn relative_loudness(audio: &[f32], ms: u64) -> f32 {
+    let at = |ms: u64| (ms as usize * RATE / 1000).min(audio.len());
+    let power = |samples: &[f32]| samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+    let here = power(&audio[at(ms - 100)..at(ms + 100)]);
+    (here / power(&audio[at(ms.saturating_sub(30_000))..at(ms + 30_000)])).sqrt()
+}
+
+#[test]
+fn chunks_and_parts_end_at_pauses_by_default() {
+    // The first book is a clean recording. The second has loud background noise.
+    for (title, file, limit) in [
+        (
+            "the_velveteen_rabbit_williams_64kb",
+            "the_velveteen_rabbit_williams_64kb.mp3",
+            0.05,
+        ),
+        (
+            "The Art of War",
+            "The Art of War/art_of_war_01-02_sun_tzu_64kb.mp3",
+            0.5,
+        ),
+    ] {
+        let source = decode(&fixtures().join(file));
+        let mut setup = Setup::new(&fixtures());
+        let options = ExportOptions {
+            part_length: Some(Length::from_ms(2 * MINUTE)),
+            ..ExportOptions::default()
+        };
+        let mut from = 0;
+        for _ in 0..2 {
+            let exported = setup.next_with(title, 4 * MINUTE, &options).unwrap();
+            assert_eq!(exported.chunk.start.as_ms(), from);
+            let mut cut = from;
+            for file in &exported.chunk.files {
+                let length = (decode(file).len() * 1000 / RATE) as u64;
+                assert!(length.abs_diff(2 * MINUTE) <= 60_000, "{length}");
+                cut += length;
+                if cut + 1_000 < source.len() as u64 * 1000 / RATE as u64 {
+                    let loudness = relative_loudness(&source, cut);
+                    assert!(loudness < limit, "{title} at {cut} ms: {loudness}");
+                }
+            }
+            from = exported.chunk.end.as_ms();
+            assert!(cut.abs_diff(from) < 300);
+        }
+    }
+}
+
+#[test]
+fn a_pause_ending_never_leaves_a_scrap_of_the_book() {
+    let mut setup = Setup::new(&fixtures());
+    let total = setup
+        .app
+        .set_position("art of war", Position::START, |_| ());
+    let near_end = total.unwrap().total.as_ms() - 5 * MINUTE;
+    let near_end = Position::from_ms(near_end);
+    setup
+        .app
+        .set_position("art of war", near_end, |_| ())
+        .unwrap();
+    // Stopping on time would leave 20 seconds.
+    let exported = setup
+        .next_with("art of war", 5 * MINUTE - 20_000, &ExportOptions::default())
+        .unwrap();
+    assert!(exported.is_end_of_book());
+}
+
+#[test]
+fn speed_fills_the_workout_with_more_of_the_book() {
+    let mut setup = Setup::new(&fixtures());
+    for (percent, book_ms) in [(150, 90_000), (250, 150_000), (75, 45_000)] {
+        let options = ExportOptions {
+            speed: Speed::from_percent(percent).unwrap(),
+            ..EXACT
+        };
+        let chunk = setup
+            .next_with("art of war", MINUTE, &options)
+            .unwrap()
+            .chunk;
+        assert_eq!(chunk.end.since(chunk.start).as_ms(), book_ms);
+        let length = (decode(&chunk.files[0]).len() * 1000 / RATE) as u64;
+        assert!(length.abs_diff(MINUTE) < 200, "{percent}%: {length}");
+        // Half of the workout is half of that part of the book.
+        let heard = Length::from_ms(MINUTE / 2);
+        let (_, position) = setup.app.listened("the art of war", heard).unwrap();
+        assert_eq!(position.since(chunk.start).as_ms(), book_ms / 2);
+    }
+}
+
+#[test]
+fn rewind_repeats_the_end_of_the_last_chunk() {
+    let mut setup = Setup::new(&fixtures());
+    let options = ExportOptions {
+        rewind: Some(Length::from_ms(10_000)),
+        ..EXACT
+    };
+    // There is nothing to repeat at the start of the book.
+    let first = setup.next_with("art of war", MINUTE, &options).unwrap();
+    assert_eq!(first.chunk.start, Position::START);
+    let second = setup.next_with("art of war", MINUTE, &options).unwrap();
+    assert_eq!(second.chunk.start.as_ms(), 50_000);
+    assert_eq!(second.chunk.end.as_ms(), 2 * MINUTE);
+    setup.app.undo("the art of war").unwrap();
+    assert_eq!(setup.position("The Art of War"), MINUTE);
+
+    // Normally the repeated piece starts at a pause as well.
+    let title = "the_velveteen_rabbit_williams_64kb";
+    let source = decode(&fixtures().join(format!("{title}.mp3")));
+    let options = ExportOptions {
+        rewind: options.rewind,
+        ..ExportOptions::default()
+    };
+    let first = setup.next_with(title, 2 * MINUTE, &options).unwrap().chunk;
+    let second = setup.next_with(title, 2 * MINUTE, &options).unwrap().chunk;
+    let repeated = first.end.since(second.start).as_ms();
+    assert!((5_000..=15_000).contains(&repeated), "{repeated}");
+    assert!(relative_loudness(&source, second.start.as_ms()) < 0.05);
+}
+
+#[test]
+fn a_moved_book_keeps_its_place_and_history() {
+    let library = tempfile::tempdir().unwrap();
+    let make = |name: &str, seconds: u32| {
+        let source = format!("sine=d={seconds}");
+        let path = library.path().join(name);
+        ffmpeg(&["-f", "lavfi", "-i", &source, path.to_str().unwrap()]);
+    };
+    make("Book.mp3", 20);
+    make("Other.mp3", 30);
+    let mut setup = Setup::new(library.path());
+    setup.next("book", 5_000).unwrap();
+    setup.next("other", 6_000).unwrap();
+
+    let shelf = library.path().join("Author/New Name");
+    std::fs::create_dir_all(&shelf).unwrap();
+    // The copy is seen while the original is still there, so it is a separate book.
+    std::fs::copy(library.path().join("Book.mp3"), shelf.join("1.mp3")).unwrap();
+    assert_eq!(setup.position("New Name"), 0);
+    std::fs::remove_file(library.path().join("Book.mp3")).unwrap();
+
+    let listing = setup.app.list(|_| ()).unwrap();
+    assert!(listing.missing.is_empty(), "{:?}", listing.missing);
+    let book = &listing.books[0];
+    assert_eq!((book.title.as_str(), book.moved), ("New Name", true));
+    assert_eq!(book.position.as_ms(), 5_000);
+    assert_eq!(setup.position("Other"), 6_000);
+
+    let next = setup.next("new name", 5_000).unwrap().chunk;
+    assert_eq!((next.number, next.start.as_ms()), (2, 5_000));
+    setup.app.undo("new name").unwrap();
+    setup.app.undo("new name").unwrap();
+    assert_eq!(setup.position("New Name"), 0);
 }

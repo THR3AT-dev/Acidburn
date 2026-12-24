@@ -70,22 +70,16 @@ pub fn plan(files: &[Length], start: Position, length: Length) -> Option<Plan> {
     })
 }
 
-/// Cuts a plan into parts of `part` each. The last one may be shorter, or slightly
-/// longer to avoid a tiny file at the end.
-pub fn split(files: &[Length], whole: &Plan, part: Length) -> Vec<Plan> {
-    let mut parts = Vec::new();
-    let mut start = whole.start;
-    while start < whole.end {
-        let left = whole.end.since(start);
-        let length = if left < part + MIN_LAST_PART {
-            left
-        } else {
-            part
-        };
-        parts.extend(plan(files, start, length));
-        start = start + length;
+/// Where to cut a chunk into parts of `part` each. The last part may be shorter, or
+/// slightly longer to avoid a tiny file at the end.
+pub fn part_ends(start: Position, end: Position, part: Length) -> Vec<Position> {
+    let mut cuts = Vec::new();
+    let mut cut = start + part;
+    while cut + MIN_LAST_PART <= end {
+        cuts.push(cut);
+        cut = cut + part;
     }
-    parts
+    cuts
 }
 
 #[cfg(test)]
@@ -152,32 +146,20 @@ mod tests {
         assert_eq!(plan.segments, [segment(1, 0, Some(4_980))]);
     }
 
-    fn split_ms(files: &[u64], start: u64, length: u64, part: u64) -> Vec<(u64, u64)> {
-        let whole = plan_ms(files, start, length).unwrap();
-        let files: Vec<Length> = files.iter().copied().map(Length::from_ms).collect();
-        split(&files, &whole, Length::from_ms(part))
-            .iter()
-            .map(|part| (part.start.as_ms(), part.end.as_ms()))
-            .collect()
-    }
-
     #[test]
-    fn parts_cover_the_chunk_without_gaps() {
-        const TEN: u64 = 600_000;
-        let parts = split_ms(&[HOUR, HOUR], HOUR / 2, HOUR, TEN);
-        assert_eq!(parts.len(), 6);
-        assert_eq!((parts[0].0, parts[5].1), (HOUR / 2, HOUR / 2 + HOUR));
-        assert!(parts.windows(2).all(|pair| pair[0].1 == pair[1].0));
-
+    fn cuts_a_chunk_into_parts() {
+        let cuts = |start: u64, end: u64| -> Vec<u64> {
+            let (start, end) = (Position::from_ms(start), Position::from_ms(end));
+            let cuts = part_ends(start, end, Length::from_secs(600));
+            cuts.into_iter().map(Position::as_ms).collect()
+        };
+        assert_eq!(cuts(HOUR, 2 * HOUR).len(), 5);
+        assert_eq!(cuts(HOUR, 2 * HOUR)[0], HOUR + 600_000);
         // 25 minutes: two full parts and a short one.
-        assert_eq!(
-            split_ms(&[HOUR], 0, 1_500_000, TEN)[2],
-            (1_200_000, 1_500_000)
-        );
-        // 20 seconds are left over, so the last part is a little longer.
-        let parts = split_ms(&[HOUR], 0, 1_220_000, TEN);
-        assert_eq!(parts, [(0, TEN), (TEN, 1_220_000)]);
+        assert_eq!(cuts(0, 1_500_000), [600_000, 1_200_000]);
+        // 20 seconds would be left over, so the last part is a little longer.
+        assert_eq!(cuts(0, 1_220_000), [600_000]);
         // The workout is shorter than one part.
-        assert_eq!(split_ms(&[HOUR], 0, 300_000, TEN), [(0, 300_000)]);
+        assert_eq!(cuts(0, 300_000), [0; 0]);
     }
 }

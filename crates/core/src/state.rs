@@ -6,11 +6,12 @@ use std::time::Duration;
 use rusqlite::types::{Assign, FromSql, FromSqlResult, ToSql, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::options::{Ending, ExportOptions, Speed};
 use crate::time::{Length, Position};
 use crate::{Error, Result};
 
 /// Each entry upgrades the database by one version. Never edit one that was released.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     // 1: first version
     "
 CREATE TABLE settings (
@@ -56,6 +57,11 @@ CREATE TABLE chunk_files (
 INSERT INTO chunk_files (chunk_id, part, path) SELECT id, 1, output_path FROM chunks;
 ALTER TABLE chunks DROP COLUMN output_path;
 ",
+    // 3: chunks can play faster or slower than the book
+    "
+ALTER TABLE chunks ADD COLUMN speed_percent INTEGER NOT NULL DEFAULT 100
+  CHECK (speed_percent > 0);
+",
 ];
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
@@ -64,8 +70,8 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 pub struct Settings {
     pub library_dir: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
-    /// Split each workout into files of this length.
-    pub part_length: Option<Length>,
+    /// Used for every chunk, unless a workout overrides them.
+    pub export: ExportOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,13 +98,15 @@ pub struct Chunk {
     pub end: Position,
     /// Where the book was before this chunk, restored by undo.
     pub previous_position: Position,
+    pub speed: Speed,
     /// The exported files, in order.
     pub files: Vec<PathBuf>,
 }
 
 impl Chunk {
-    pub fn length(&self) -> Length {
-        self.end.since(self.start)
+    /// How long it takes to listen to.
+    pub fn listening_time(&self) -> Length {
+        self.speed.listening_time(self.end.since(self.start))
     }
 }
 
@@ -127,12 +135,24 @@ impl Store {
                 })
                 .optional()?)
         };
+        let length = |key: &str| -> Result<Option<Length>> {
+            let ms = get(key)?.and_then(|ms| ms.parse().ok());
+            Ok(ms.map(Length::from_ms))
+        };
         Ok(Settings {
             library_dir: get("library_dir")?.map(PathBuf::from),
             output_dir: get("output_dir")?.map(PathBuf::from),
-            part_length: get("part_length_ms")?
-                .and_then(|ms| ms.parse().ok())
-                .map(Length::from_ms),
+            export: ExportOptions {
+                part_length: length("part_length_ms")?,
+                ending: match get("ending")?.as_deref() {
+                    Some("exact") => Ending::Exact,
+                    _ => Ending::Pause,
+                },
+                rewind: length("rewind_ms")?,
+                speed: get("speed_percent")?
+                    .and_then(|percent| Speed::from_percent(percent.parse().ok()?))
+                    .unwrap_or_default(),
+            },
         })
     }
 
@@ -143,12 +163,20 @@ impl Store {
                 Error::InvalidSetting(format!("{} is not valid Unicode", path.display()))
             }),
         };
-        let part_length = settings.part_length.map(|part| part.as_ms().to_string());
+        let length = |length: Option<Length>| length.map(|length| length.as_ms().to_string());
+        let export = &settings.export;
+        let ending = match export.ending {
+            Ending::Pause => "pause",
+            Ending::Exact => "exact",
+        };
         let tx = self.db.transaction()?;
         for (key, value) in [
             ("library_dir", text(&settings.library_dir)?),
             ("output_dir", text(&settings.output_dir)?),
-            ("part_length_ms", part_length),
+            ("part_length_ms", length(export.part_length)),
+            ("ending", Some(ending.to_owned())),
+            ("rewind_ms", length(export.rewind)),
+            ("speed_percent", Some(export.speed.as_percent().to_string())),
         ] {
             match value {
                 Some(value) => tx.execute(
@@ -187,6 +215,29 @@ impl Store {
             [path],
             read_book,
         )?)
+    }
+
+    /// Points the history of `old`, whose files are gone, at the place of `new`.
+    /// Does nothing and returns false if `new` already has a history of its own.
+    pub fn move_book(&mut self, old: &Book, new: &Book) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM books WHERE id = ?1 AND position_ms = 0
+             AND NOT EXISTS (SELECT 1 FROM chunks WHERE book_id = ?1)",
+            [new.id],
+        )?;
+        let moved = tx.execute(
+            "UPDATE books SET path = ?3, title = ?4 WHERE id = ?1 AND path = ?2",
+            params![old.id, old.path, new.path, new.title],
+        );
+        // Without a commit, both changes are dropped.
+        if removed != 1 || moved? != 1 {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// The book's files, in listening order.
@@ -260,15 +311,16 @@ impl Store {
         tx.execute(
             &format!(
                 "INSERT INTO chunks (book_id, number, start_ms, end_ms, previous_position_ms,
-                                     created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, {NOW})"
+                                     speed_percent, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, {NOW})"
             ),
             params![
                 book_id,
                 chunk.number,
                 chunk.start,
                 chunk.end,
-                chunk.previous_position
+                chunk.previous_position,
+                chunk.speed.as_percent()
             ],
         )?;
         let chunk_id = tx.last_insert_rowid();
@@ -374,7 +426,7 @@ fn read_book(row: &Row) -> rusqlite::Result<Book> {
 fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
     let found = db
         .query_row(
-            "SELECT id, number, start_ms, end_ms, previous_position_ms FROM chunks
+            "SELECT id, number, start_ms, end_ms, previous_position_ms, speed_percent FROM chunks
              WHERE book_id = ?1 AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
             [book_id],
             |row| {
@@ -383,6 +435,7 @@ fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
                     start: row.get(2)?,
                     end: row.get(3)?,
                     previous_position: row.get(4)?,
+                    speed: Speed::from_percent(row.get(5)?).unwrap_or_default(),
                     files: Vec::new(),
                 };
                 Ok((row.get::<_, i64>(0)?, chunk))
@@ -413,6 +466,7 @@ mod tests {
             start: ms(start_ms),
             end: ms(end_ms),
             previous_position: ms(start_ms),
+            speed: Speed::from_percent(125).unwrap(),
             files: vec!["part 1.mp3".into(), "part 2.mp3".into()],
         }
     }
@@ -491,6 +545,7 @@ mod tests {
         assert_eq!(store.book("one", "One").unwrap().position, ms(1_000));
         let last = store.last_chunk(7).unwrap().unwrap();
         assert_eq!(last.files, [PathBuf::from("old.mp3")]);
+        assert_eq!(last.speed, Speed::NORMAL);
         let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
         assert_eq!(version(&backup).unwrap(), 1);
     }
@@ -503,11 +558,16 @@ mod tests {
         let mut settings = Settings {
             library_dir: Some("books".into()),
             output_dir: Some("out".into()),
-            part_length: Some(Length::from_secs(600)),
+            export: ExportOptions {
+                part_length: Some(Length::from_secs(600)),
+                ending: Ending::Exact,
+                rewind: Some(Length::from_secs(10)),
+                speed: Speed::from_percent(125).unwrap(),
+            },
         };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().unwrap(), settings);
-        settings.part_length = None;
+        settings.export = ExportOptions::default();
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().unwrap(), settings);
     }

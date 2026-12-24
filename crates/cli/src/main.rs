@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use acidburn_core::{App, Length, Position, Result};
-use clap::{Parser, Subcommand};
+use acidburn_core::{App, Ending, ExportOptions, Length, Position, Result, Speed};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Cut audiobooks into workout-length MP3s and remember your place.
 #[derive(Parser)]
@@ -24,9 +24,8 @@ enum Command {
         /// Folder where chunks are saved
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Split every workout into files of this length, for example 10m, or "off"
-        #[arg(long)]
-        split: Option<Split>,
+        #[command(flatten)]
+        export: ExportArgs,
     },
     /// Show your books and your place in each
     List {
@@ -47,9 +46,8 @@ enum Command {
         book: String,
         /// Workout length, for example 45m, 1h or 1h15m
         length: Length,
-        /// Split this workout into files of this length, for example 10m, or "off"
-        #[arg(long)]
-        split: Option<Split>,
+        #[command(flatten)]
+        export: ExportArgs,
     },
     /// Correct your place when you only heard part of the last chunk
     Listened {
@@ -65,11 +63,58 @@ enum Command {
     },
 }
 
-/// A part length, or `off`.
-#[derive(Clone, Copy)]
-struct Split(Option<Length>);
+/// Used by `config` for every workout, and by `next` for just one.
+#[derive(Args)]
+struct ExportArgs {
+    /// Where files end: at a pause within 30 seconds, or exactly on time
+    #[arg(long, value_enum)]
+    end: Option<EndAt>,
+    /// Split the workout into files of this length, for example 10m, or "off"
+    #[arg(long, value_name = "LENGTH")]
+    split: Option<Toggle>,
+    /// Start by repeating a little of the last chunk, for example 10s, or "off"
+    #[arg(long, value_name = "LENGTH")]
+    rewind: Option<Toggle>,
+    /// Playback speed, for example 1.25
+    #[arg(long)]
+    speed: Option<Speed>,
+}
 
-impl FromStr for Split {
+impl ExportArgs {
+    fn is_empty(&self) -> bool {
+        self.end.is_none() && self.split.is_none() && self.rewind.is_none() && self.speed.is_none()
+    }
+
+    fn apply(&self, options: &mut ExportOptions) {
+        if let Some(end) = self.end {
+            options.ending = match end {
+                EndAt::Pause => Ending::Pause,
+                EndAt::Exact => Ending::Exact,
+            };
+        }
+        if let Some(Toggle(length)) = self.split {
+            options.part_length = length;
+        }
+        if let Some(Toggle(length)) = self.rewind {
+            options.rewind = length;
+        }
+        if let Some(speed) = self.speed {
+            options.speed = speed;
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EndAt {
+    Pause,
+    Exact,
+}
+
+/// A length, or `off`.
+#[derive(Clone, Copy)]
+struct Toggle(Option<Length>);
+
+impl FromStr for Toggle {
     type Err = acidburn_core::Error;
 
     fn from_str(text: &str) -> Result<Self> {
@@ -97,15 +142,13 @@ fn run(command: Command) -> Result<()> {
         Command::Config {
             library,
             output,
-            split,
+            export,
         } => {
             let mut settings = app.settings()?;
-            if library.is_some() || output.is_some() || split.is_some() {
+            if library.is_some() || output.is_some() || !export.is_empty() {
                 settings.library_dir = library.or(settings.library_dir);
                 settings.output_dir = output.or(settings.output_dir);
-                if let Some(Split(part_length)) = split {
-                    settings.part_length = part_length;
-                }
+                export.apply(&mut settings.export);
                 settings = app.save_settings(settings)?;
             }
             let show = |dir: Option<PathBuf>| {
@@ -113,10 +156,15 @@ fn run(command: Command) -> Result<()> {
             };
             println!("Library: {}", show(settings.library_dir));
             println!("Output:  {}", show(settings.output_dir));
-            match settings.part_length {
-                Some(part) => println!("Split:   into files of {part}"),
-                None => println!("Split:   off"),
-            }
+            let toggle = |length: Option<Length>| length.map_or("off".into(), |l| l.to_string());
+            let ending = match settings.export.ending {
+                Ending::Pause => "at a pause within 30 seconds",
+                Ending::Exact => "exactly on time",
+            };
+            println!("End:     {ending}");
+            println!("Split:   {}", toggle(settings.export.part_length));
+            println!("Rewind:  {}", toggle(settings.export.rewind));
+            println!("Speed:   {}", settings.export.speed);
         }
         Command::List { files } => {
             let listing = app.list(measuring)?;
@@ -134,6 +182,9 @@ fn run(command: Command) -> Result<()> {
                         book.total,
                         book.remaining()
                     );
+                }
+                if book.moved {
+                    println!("    found in a new place, so your position moved with it");
                 }
                 if book.files_changed && book.position > Position::START {
                     println!("    WARNING: its files changed, so check that your place is right");
@@ -164,14 +215,12 @@ fn run(command: Command) -> Result<()> {
         Command::Next {
             book,
             length,
-            split,
+            export,
         } => {
-            let part_length = match split {
-                Some(Split(part_length)) => part_length,
-                None => app.settings()?.part_length,
-            };
+            let mut options = app.settings()?.export;
+            export.apply(&mut options);
             let show_progress = std::io::stderr().is_terminal();
-            let result = app.export_next(&book, length, part_length, measuring, |done| {
+            let result = app.export_next(&book, length, &options, measuring, |done| {
                 if show_progress {
                     eprint!("\rExporting... {:3.0}%", done * 100.0);
                     let _ = std::io::stderr().flush();
@@ -191,7 +240,7 @@ fn run(command: Command) -> Result<()> {
                 exported.title,
                 chunk.start,
                 chunk.end,
-                chunk.length()
+                chunk.listening_time()
             );
             if exported.is_end_of_book() {
                 println!("That is the end of the book.");

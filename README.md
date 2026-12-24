@@ -38,15 +38,29 @@ acidburn listened dune 40m     # only heard 40 minutes of the last chunk
 acidburn undo dune             # go back to before the last chunk
 ```
 
-If your player forgets its place when switched off, split workouts into shorter files:
+Chunks end at a pause in the narration, up to 30 seconds earlier or later than you asked, so they don't stop mid-sentence.
+
+## Options
+
+| Option | Default | What it does |
+|---|---|---|
+| `--end exact` | `pause` | Stop exactly on time instead |
+| `--split 10m` | `off` | Make several 10-minute files, for players that forget their place |
+| `--rewind 10s` | `off` | Start by repeating the last few seconds of the previous chunk |
+| `--speed 1.25` | `1` | Play faster or slower (0.5 to 3) |
+
+Use them with `next` for one workout, or with `config` for every workout:
 
 ```sh
-acidburn next dune 1h --split 10m   # this workout: six 10-minute files
-acidburn config --split 10m         # every workout from now on
-acidburn config --split off         # back to one file
+acidburn next dune 1h --speed 1.25
+acidburn config --split 10m --rewind 10s
 ```
 
+Workout, part and rewind lengths are listening time: a 1-hour workout at 1.25x is a 1-hour file that covers 1 hour 15 minutes of the book.
+
 Any part of a title works, as long as it matches one book. `acidburn list --files` shows the order of a book's files.
+
+If you move or rename a book inside the library, your place moves with it.
 
 Your audiobooks are never changed. Copy-protected Audible files are not supported.
 

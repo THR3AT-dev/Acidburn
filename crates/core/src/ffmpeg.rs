@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::options::Speed;
+use crate::planner::Segment;
 use crate::time::Length;
 use crate::{Error, Result};
 
@@ -63,6 +65,50 @@ impl Tools {
             Err(Error::NoMp3Encoder)
         }
     }
+}
+
+/// Adds the inputs and filters that turn segments into one mono stream.
+pub fn add_audio(
+    command: &mut Command,
+    segments: &[Segment],
+    files: &[PathBuf],
+    rate: u32,
+    speed: Speed,
+) {
+    for segment in segments {
+        // Before -i, so ffmpeg jumps there instead of decoding everything up to it.
+        command.args(["-ss", &segment.offset.ffmpeg_seconds()]);
+        if let Some(length) = segment.length {
+            command.args(["-t", &length.ffmpeg_seconds()]);
+        }
+        command.arg("-i").arg(&files[segment.file]);
+    }
+
+    // Give every part the same format first: files within a book can differ.
+    // Some files also have many tiny holes. `async` fills them with silence, so that
+    // the audio does not run ahead of the saved positions.
+    let count = segments.len();
+    let mut filter = String::new();
+    for i in 0..count {
+        filter += &format!(
+            "[{i}:a:0]aresample={rate}:async=1:min_hard_comp=0.03,\
+             aformat=sample_fmts=fltp:channel_layouts=mono[a{i}];"
+        );
+    }
+    for i in 0..count {
+        filter += &format!("[a{i}]");
+    }
+    filter += &format!("concat=n={count}:v=0:a=1");
+    match speed.as_percent() {
+        100 => {}
+        // A single step above 2x would skip audio instead of blending it.
+        percent if percent > 200 => {
+            filter += &format!(",atempo=2,atempo={}", f64::from(percent) / 200.0);
+        }
+        percent => filter += &format!(",atempo={}", f64::from(percent) / 100.0),
+    }
+    filter += "[out]";
+    command.args(["-filter_complex", &filter, "-map", "[out]"]);
 }
 
 fn missing(program: &Path, source: std::io::Error) -> Error {

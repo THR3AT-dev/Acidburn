@@ -9,10 +9,14 @@ use std::time::UNIX_EPOCH;
 use crate::exporter::Export;
 use crate::ffmpeg::Tools;
 use crate::library::{self, FoundBook};
+use crate::options::{Ending, ExportOptions};
 use crate::probe::{self, Probe};
 use crate::state::{Book, BookFile, Chunk, Settings, Store};
 use crate::time::{Length, Position};
-use crate::{Error, Result, planner};
+use crate::{Error, Result, pause, planner};
+
+/// How far a cut may move to reach a pause, in listening time.
+const PAUSE_REACH: Length = Length::from_secs(30);
 
 pub struct App {
     store: Store,
@@ -28,6 +32,8 @@ pub struct BookStatus {
     pub files: Vec<String>,
     /// The files changed since last time, so the position may be off.
     pub files_changed: bool,
+    /// The book was found in a new place, and its position moved with it.
+    pub moved: bool,
 }
 
 impl BookStatus {
@@ -66,6 +72,7 @@ struct Synced {
     book: Book,
     files: Vec<BookFile>,
     changed: bool,
+    moved: bool,
 }
 
 impl Synced {
@@ -119,7 +126,7 @@ impl App {
                     .into(),
             ));
         }
-        settings.part_length.map_or(Ok(()), check_part_length)?;
+        settings.export.check()?;
         self.store.save_settings(&settings)?;
         Ok(settings)
     }
@@ -128,18 +135,20 @@ impl App {
     /// `measuring` is called with the title of each book that needs it.
     pub fn list(&mut self, mut measuring: impl FnMut(&str)) -> Result<Listing> {
         let (root, scan) = self.scan()?;
+        let missing = self.missing(&scan.books)?;
         let mut listing = Listing {
             problems: scan.skipped,
             ..Listing::default()
         };
         for found in &scan.books {
-            match self.sync(&root, found, &mut measuring) {
+            match self.sync(&root, found, &missing, &mut measuring) {
                 Ok(synced) => listing.books.push(BookStatus {
                     total: synced.total(),
                     title: synced.book.title,
                     position: synced.book.position,
                     files: synced.files.into_iter().map(|file| file.path).collect(),
                     files_changed: synced.changed,
+                    moved: synced.moved,
                 }),
                 Err(e @ Error::Unreadable { .. }) => {
                     listing.problems.push(format!("{}: {e}", found.title));
@@ -148,11 +157,8 @@ impl App {
             }
         }
         listing.missing = self
-            .store
-            .books()?
+            .missing(&scan.books)?
             .into_iter()
-            .filter(|book| book.position > Position::START)
-            .filter(|book| scan.books.iter().all(|found| found.path != book.path))
             .map(|book| (book.title, book.position))
             .collect();
         Ok(listing)
@@ -164,8 +170,8 @@ impl App {
         position: Position,
         mut measuring: impl FnMut(&str),
     ) -> Result<BookStatus> {
-        let (root, found) = self.find(query)?;
-        let synced = self.sync(&root, &found, &mut measuring)?;
+        let (root, found, missing) = self.find(query)?;
+        let synced = self.sync(&root, &found, &missing, &mut measuring)?;
         let total = synced.total();
         if position > Position::START + total {
             return Err(Error::PastEnd {
@@ -180,28 +186,29 @@ impl App {
             total,
             files: synced.files.into_iter().map(|file| file.path).collect(),
             files_changed: false,
+            moved: synced.moved,
         })
     }
 
-    /// Exports the next `length` of a book and moves its position to the end of it.
-    /// With `part_length`, the chunk is split into several files of that length.
+    /// Exports enough of a book to fill `length` of listening, and moves its position to
+    /// the end of that.
     /// `progress` receives the fraction done, from 0 to 1.
     pub fn export_next(
         &mut self,
         query: &str,
         length: Length,
-        part_length: Option<Length>,
+        options: &ExportOptions,
         mut measuring: impl FnMut(&str),
         mut progress: impl FnMut(f64),
     ) -> Result<Exported> {
-        part_length.map_or(Ok(()), check_part_length)?;
+        options.check()?;
         let output_dir = self
             .store
             .settings()?
             .output_dir
             .ok_or(Error::NotConfigured("output"))?;
-        let (root, found) = self.find(query)?;
-        let synced = self.sync(&root, &found, &mut measuring)?;
+        let (root, found, missing) = self.find(query)?;
+        let synced = self.sync(&root, &found, &missing, &mut measuring)?;
         let title = synced.book.title.clone();
         let position = synced.book.position;
         if synced.changed && position > Position::START {
@@ -209,18 +216,51 @@ impl App {
         }
 
         let durations: Vec<Length> = synced.files.iter().map(|file| file.duration).collect();
-        let plan = planner::plan(&durations, position, length)
+        let files: Vec<PathBuf> = synced.files.iter().map(|f| root.join(&f.path)).collect();
+        let speed = options.speed;
+        let plan = planner::plan(&durations, position, speed.book_time(length))
             .ok_or_else(|| Error::Finished(title.clone()))?;
-        let parts = match part_length {
-            Some(part) => planner::split(&durations, &plan, part),
-            None => vec![plan.clone()],
+
+        // Moves a cut to a pause, but never by more than a quarter of what it ends.
+        let to_pause = |cut: Position, length: Length| {
+            let reach = PAUSE_REACH.min(Length::from_ms(length.as_ms() / 4));
+            let reach = speed.book_time(reach);
+            let end_of_book = Position::START + synced.total();
+            match options.ending {
+                Ending::Exact => Ok(cut),
+                Ending::Pause if end_of_book.since(cut) <= reach => Ok(end_of_book),
+                Ending::Pause => pause::near(&self.tools, &files, &durations, cut, reach),
+            }
         };
+        let mut start = position;
+        if let Some(rewind) = options.rewind {
+            let rewind = speed.book_time(rewind);
+            start = position.back(rewind);
+            if options.ending == Ending::Pause && start > Position::START {
+                let reach = Length::from_ms(rewind.as_ms() / 2);
+                start = pause::near(&self.tools, &files, &durations, start, reach)?;
+            }
+        }
+        let end = to_pause(plan.end, length)?;
+        let mut cuts = Vec::new();
+        if let Some(part) = options.part_length {
+            let ends = planner::part_ends(start, end, speed.book_time(part));
+            let moved = parallel(&ends, |cut| to_pause(*cut, part));
+            cuts = moved.into_iter().collect::<Result<_>>()?;
+        }
+        cuts.push(end);
+        let mut from = start;
+        let mut parts = Vec::new();
+        for to in cuts {
+            parts.extend(planner::plan(&durations, from, to.since(from)));
+            from = to;
+        }
+
         let number = self
             .store
             .last_chunk(synced.book.id)?
             .map_or(1, |chunk| chunk.number + 1);
-        let files: Vec<PathBuf> = synced.files.iter().map(|f| root.join(&f.path)).collect();
-        let chunk_length = plan.end.since(plan.start);
+        let total_time = speed.listening_time(end.since(start));
         let exported_files = Export {
             tools: &self.tools,
             title: &title,
@@ -228,14 +268,16 @@ impl App {
             parts: &parts,
             files: &files,
             output_dir: &output_dir,
+            speed,
         }
-        .run(|done| progress((done.as_ms() as f64 / chunk_length.as_ms() as f64).min(1.0)))?;
+        .run(|done| progress((done.as_ms() as f64 / total_time.as_ms() as f64).min(1.0)))?;
 
         let chunk = Chunk {
             number,
-            start: plan.start,
-            end: plan.end,
+            start,
+            end,
             previous_position: position,
+            speed,
             files: exported_files,
         };
         self.store.record_chunk(synced.book.id, &chunk)?;
@@ -246,7 +288,7 @@ impl App {
         })
     }
 
-    /// Records that only the first `heard` of the last chunk was heard.
+    /// Records that only the first `heard` of the last chunk was heard, in listening time.
     /// Returns the title and the new position.
     pub fn listened(&mut self, query: &str, heard: Length) -> Result<(String, Position)> {
         let book = self.find_saved(query)?;
@@ -254,11 +296,11 @@ impl App {
             .store
             .last_chunk(book.id)?
             .ok_or_else(|| Error::NoChunks(book.title.clone()))?;
-        let length = chunk.length();
+        let length = chunk.listening_time();
         if heard > length {
             return Err(Error::LongerThanChunk(length));
         }
-        let position = chunk.start + heard;
+        let position = (chunk.start + chunk.speed.book_time(heard)).min(chunk.end);
         self.store.set_position(book.id, position)?;
         Ok((book.title, position))
     }
@@ -281,9 +323,20 @@ impl App {
         Ok((root, scan))
     }
 
-    fn find(&self, query: &str) -> Result<(PathBuf, FoundBook)> {
+    /// Returns the library folder, the matching book, and any [`Self::missing`] books.
+    fn find(&self, query: &str) -> Result<(PathBuf, FoundBook, Vec<Book>)> {
         let (root, scan) = self.scan()?;
-        Ok((root, pick(query, scan.books, |book| &book.title)?))
+        let missing = self.missing(&scan.books)?;
+        Ok((root, pick(query, scan.books, |book| &book.title)?, missing))
+    }
+
+    /// Books that were started, but whose files are no longer where they were.
+    fn missing(&self, found: &[FoundBook]) -> Result<Vec<Book>> {
+        let mut books = self.store.books()?;
+        books.retain(|book| {
+            book.position > Position::START && found.iter().all(|found| found.path != book.path)
+        });
+        Ok(books)
     }
 
     fn find_saved(&self, query: &str) -> Result<Book> {
@@ -295,6 +348,7 @@ impl App {
         &mut self,
         root: &Path,
         found: &FoundBook,
+        missing: &[Book],
         measuring: &mut impl FnMut(&str),
     ) -> Result<Synced> {
         let book = self.store.book(&found.path, &found.title)?;
@@ -320,11 +374,7 @@ impl App {
             current.push((path, metadata.len(), modified_ms, duration));
         }
         if current.len() == stored.len() && current.iter().all(|file| file.3.is_some()) {
-            return Ok(Synced {
-                book,
-                files: stored,
-                changed: false,
-            });
+            return self.finish_sync(book, stored, false, missing);
         }
 
         measuring(&found.title);
@@ -351,10 +401,46 @@ impl App {
         };
         let changed = !stored.is_empty() && layout(&stored) != layout(&files);
         self.store.replace_files(book.id, &files)?;
+        self.finish_sync(book, files, changed, missing)
+    }
+
+    /// If this is a missing book in a new place, continues its history here.
+    fn finish_sync(
+        &mut self,
+        mut book: Book,
+        files: Vec<BookFile>,
+        changed: bool,
+        missing: &[Book],
+    ) -> Result<Synced> {
+        let mut moved = false;
+        if book.position == Position::START {
+            let audio = |files: &[BookFile]| -> Vec<(u64, Length)> {
+                files.iter().map(|f| (f.size_bytes, f.duration)).collect()
+            };
+            let mut same = Vec::new();
+            for old in missing {
+                if audio(&self.store.files(old.id)?) == audio(&files) {
+                    same.push(old);
+                }
+            }
+            // With several candidates, there is no telling which place is meant.
+            if let [old] = same[..]
+                && self.store.move_book(old, &book)?
+            {
+                book = Book {
+                    id: old.id,
+                    position: old.position,
+                    ..book
+                };
+                self.store.replace_files(book.id, &files)?;
+                moved = true;
+            }
+        }
         Ok(Synced {
             book,
             files,
             changed,
+            moved,
         })
     }
 }
@@ -369,15 +455,6 @@ fn existing_dir(dir: &Path) -> Result<PathBuf> {
     }
     // Rebuilding from components drops trailing slashes, so folders compare equal.
     Ok(absolute.components().collect())
-}
-
-fn check_part_length(part: Length) -> Result<()> {
-    if part < Length::from_secs(60) {
-        return Err(Error::InvalidSetting(
-            "parts must be at least 1 minute long".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Picks the item whose title equals the query, or else the only one containing it.

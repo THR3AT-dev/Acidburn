@@ -27,6 +27,11 @@ impl Position {
         self.0
     }
 
+    /// Moves back, stopping at the start of the book.
+    pub const fn back(self, length: Length) -> Self {
+        Self(self.0.saturating_sub(length.0))
+    }
+
     /// How far this is past `earlier`, or zero if it is not.
     pub const fn since(self, earlier: Self) -> Length {
         Length(self.0.saturating_sub(earlier.0))
