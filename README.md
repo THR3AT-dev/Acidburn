@@ -27,6 +27,8 @@ acidburn config --library ~/audiobooks --output ~/workouts
 
 In the library folder, each subfolder of audio files is one book, and so is each loose audio file.
 
+A book split into disc folders, such as `Dune/CD1` and `Dune/CD2`, is also one book. The folders must be named `CD`, `Disc`, `Disk` or `Part` plus a number and nothing else, and there must be at least two, with no other audio folders or files next to them.
+
 ## Use
 
 ```sh
@@ -58,9 +60,13 @@ acidburn config --split 10m --rewind 10s
 
 Workout, part and rewind lengths are listening time: a 1-hour workout at 1.25x is a 1-hour file that covers 1 hour 15 minutes of the book.
 
-Any part of a title works, as long as it matches one book. `acidburn list --files` shows the order of a book's files.
+A book's title is its album tag if all of its files have the same one, otherwise its folder or file name. If two books would have the same title, `list` adds the folder they are in, such as `CD1 (Series A)`.
+
+Any part of a title works, and so does any part of a book's path in the library, as long as it matches one book. An exact title always wins. `acidburn list --files` shows the order of a book's files.
 
 If you move or rename a book inside the library, your place moves with it.
+
+Exported files are named after the title. If another book already uses that name, a number is added, so books never overwrite each other's files.
 
 Your audiobooks are never changed. Copy-protected Audible files are not supported.
 

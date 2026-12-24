@@ -35,14 +35,14 @@ enum Command {
     },
     /// Set your place in a book
     Set {
-        /// Any part of the title
+        /// Any part of the title or of its path in the library
         book: String,
         /// For example 10h, 10h15m or 10:15:00
         position: Position,
     },
     /// Export the next chunk and move your place to its end
     Next {
-        /// Any part of the title
+        /// Any part of the title or of its path in the library
         book: String,
         /// Workout length, for example 45m, 1h or 1h15m
         length: Length,
@@ -51,14 +51,14 @@ enum Command {
     },
     /// Correct your place when you only heard part of the last chunk
     Listened {
-        /// Any part of the title
+        /// Any part of the title or of its path in the library
         book: String,
         /// How much of the chunk you heard, for example 40m
         length: Length,
     },
     /// Go back to before the last chunk
     Undo {
-        /// Any part of the title
+        /// Any part of the title or of its path in the library
         book: String,
     },
 }

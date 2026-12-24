@@ -1,16 +1,16 @@
 //! The operations a user interface offers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::exporter::Export;
+use crate::exporter::{self, Export};
 use crate::ffmpeg::Tools;
-use crate::library::{self, FoundBook};
+use crate::library::{self, FoundBook, FoundFile};
 use crate::options::ExportOptions;
 use crate::parallel::parallel;
 use crate::probe::{self, Probe};
-use crate::state::{Book, BookFile, Chunk, Settings, Store};
+use crate::state::{Album, Book, BookFile, Chunk, Settings, Store};
 use crate::time::{Length, Position};
 use crate::{Error, Result, pause, planner};
 
@@ -21,6 +21,9 @@ pub struct App {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookStatus {
+    /// Stays the same when the book is renamed or moved.
+    pub id: i64,
+    /// Different from the title of every other book.
     pub title: String,
     pub position: Position,
     pub total: Length,
@@ -65,6 +68,7 @@ impl Exported {
 }
 
 struct Synced {
+    /// Its title may not be unique: see [`App::titles`].
     book: Book,
     files: Vec<BookFile>,
     changed: bool,
@@ -130,32 +134,48 @@ impl App {
     /// Lists every book, measuring any that are new or changed.
     /// `measuring` is called with the title of each book that needs it.
     pub fn list(&mut self, mut measuring: impl FnMut(&str)) -> Result<Listing> {
-        let (root, scan) = self.scan()?;
-        let missing = self.missing(&scan.books)?;
+        let (root, scan) = self.scan_with_tags()?;
+        let gone = self.moved_away(&scan.books)?;
+        let titles = self.titles(&scan.books)?;
         let mut listing = Listing {
             problems: scan.skipped,
             ..Listing::default()
         };
+        let mut books = Vec::new();
         for found in &scan.books {
-            match self.sync(&root, found, &missing, &mut measuring) {
-                Ok(synced) => listing.books.push(BookStatus {
-                    total: synced.total(),
-                    title: synced.book.title,
-                    position: synced.book.position,
-                    files: synced.files.into_iter().map(|file| file.path).collect(),
-                    files_changed: synced.changed,
-                    moved: synced.moved,
-                }),
+            let title = &titles[&found.path];
+            match self.sync(&root, found, &gone, || measuring(title)) {
+                Ok(synced) => books.push(synced),
                 Err(e @ Error::Unreadable { .. }) => {
-                    listing.problems.push(format!("{}: {e}", found.title));
+                    listing.problems.push(format!("{title}: {e}"));
                 }
                 Err(e) => return Err(e),
             }
         }
+        // Following a moved book can free up a title.
+        let titles = self.titles(&scan.books)?;
+        listing.books = books
+            .into_iter()
+            .map(|synced| BookStatus {
+                id: synced.book.id,
+                total: synced.total(),
+                title: titles[&synced.book.path].clone(),
+                position: synced.book.position,
+                files: synced.files.into_iter().map(|file| file.path).collect(),
+                files_changed: synced.changed,
+                moved: synced.moved,
+            })
+            .collect();
+        listing
+            .books
+            .sort_by(|a, b| library::natural_cmp(&a.title, &b.title));
         listing.missing = self
             .missing(&scan.books)?
             .into_iter()
-            .map(|book| (book.title, book.position))
+            .map(|book| {
+                let title = titles.get(&book.path).cloned();
+                (title.unwrap_or(book.title), book.position)
+            })
             .collect();
         Ok(listing)
     }
@@ -164,10 +184,9 @@ impl App {
         &mut self,
         query: &str,
         position: Position,
-        mut measuring: impl FnMut(&str),
+        measuring: impl FnMut(&str),
     ) -> Result<BookStatus> {
-        let (root, found, missing) = self.find(query)?;
-        let synced = self.sync(&root, &found, &missing, &mut measuring)?;
+        let (_, title, synced) = self.find(query, measuring)?;
         let total = synced.total();
         if position > Position::START + total {
             return Err(Error::PastEnd {
@@ -177,7 +196,8 @@ impl App {
         }
         self.store.set_position(synced.book.id, position)?;
         Ok(BookStatus {
-            title: synced.book.title,
+            id: synced.book.id,
+            title,
             position,
             total,
             files: synced.files.into_iter().map(|file| file.path).collect(),
@@ -194,7 +214,7 @@ impl App {
         query: &str,
         length: Length,
         options: &ExportOptions,
-        mut measuring: impl FnMut(&str),
+        measuring: impl FnMut(&str),
         mut progress: impl FnMut(f64),
     ) -> Result<Exported> {
         options.check()?;
@@ -203,9 +223,7 @@ impl App {
             .settings()?
             .output_dir
             .ok_or(Error::NotConfigured("output"))?;
-        let (root, found, missing) = self.find(query)?;
-        let synced = self.sync(&root, &found, &missing, &mut measuring)?;
-        let title = synced.book.title.clone();
+        let (root, title, synced) = self.find(query, measuring)?;
         let position = synced.book.position;
         if synced.changed && position > Position::START {
             return Err(Error::FilesChanged { title, position });
@@ -234,10 +252,15 @@ impl App {
             .store
             .last_chunk(synced.book.id)?
             .map_or(1, |chunk| chunk.number + 1);
+        // Claimed before writing anything, so that no other book can write these files.
+        let output_name = self
+            .store
+            .claim_output_name(synced.book.id, &exporter::safe_file_name(&title))?;
         let total_time = speed.listening_time(end.since(start));
         let exported_files = Export {
             tools: &self.tools,
             title: &title,
+            output_name: &output_name,
             number,
             parts: &parts,
             files: &files,
@@ -265,26 +288,26 @@ impl App {
     /// Records that only the first `heard` of the last chunk was heard, in listening time.
     /// Returns the title and the new position.
     pub fn listened(&mut self, query: &str, heard: Length) -> Result<(String, Position)> {
-        let book = self.find_saved(query)?;
+        let (title, book) = self.find_saved(query)?;
         let chunk = self
             .store
             .last_chunk(book.id)?
-            .ok_or_else(|| Error::NoChunks(book.title.clone()))?;
+            .ok_or_else(|| Error::NoChunks(title.clone()))?;
         let length = chunk.listening_time();
         if heard > length {
             return Err(Error::LongerThanChunk(length));
         }
         let position = (chunk.start + chunk.speed.book_time(heard)).min(chunk.end);
         self.store.set_position(book.id, position)?;
-        Ok((book.title, position))
+        Ok((title, position))
     }
 
     /// Goes back to before the last chunk. Its MP3 is left alone.
     pub fn undo(&mut self, query: &str) -> Result<(String, Chunk)> {
-        let book = self.find_saved(query)?;
+        let (title, book) = self.find_saved(query)?;
         match self.store.undo(book.id)? {
-            Some(chunk) => Ok((book.title, chunk)),
-            None => Err(Error::NoChunks(book.title)),
+            Some(chunk) => Ok((title, chunk)),
+            None => Err(Error::NoChunks(title)),
         }
     }
 
@@ -297,11 +320,89 @@ impl App {
         Ok((root, scan))
     }
 
-    /// Returns the library folder, the matching book, and any [`Self::missing`] books.
-    fn find(&self, query: &str) -> Result<(PathBuf, FoundBook, Vec<Book>)> {
-        let (root, scan) = self.scan()?;
-        let missing = self.missing(&scan.books)?;
-        Ok((root, pick(query, scan.books, |book| &book.title)?, missing))
+    /// Finds the books, titled by their tags. Reads those of new and changed files first, so
+    /// that a book has the same title whether or not it has been measured.
+    fn scan_with_tags(&mut self) -> Result<(PathBuf, library::Scan)> {
+        let (root, mut scan) = self.scan()?;
+        let mut albums = self.store.albums()?;
+        let mut unread = Vec::new();
+        for file in scan.books.iter().flat_map(|book| &book.files) {
+            // Files that cannot be read are reported when they are measured.
+            let Ok((size_bytes, modified_ms)) = size_and_date(&root.join(&file.path)) else {
+                continue;
+            };
+            let is_known = albums
+                .get(&file.path)
+                .is_some_and(|a| a.size_bytes == size_bytes && a.modified_ms == modified_ms);
+            if !is_known {
+                unread.push((file.path.clone(), size_bytes, modified_ms));
+            }
+        }
+        let names = parallel(&unread, |(path, _, _)| {
+            probe::album(&self.tools, &root.join(path))
+        });
+        let mut read = Vec::new();
+        for ((path, size_bytes, modified_ms), name) in unread.into_iter().zip(names) {
+            let name = match name {
+                Ok(name) => name,
+                Err(Error::Unreadable { .. }) => {
+                    albums.remove(&path);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let album = Album {
+                size_bytes,
+                modified_ms,
+                name,
+            };
+            read.push((path, album));
+        }
+        if !read.is_empty() {
+            self.store.save_albums(&read)?;
+            albums.extend(read);
+        }
+        use_albums(&mut scan.books, &albums);
+        Ok((root, scan))
+    }
+
+    /// A unique title for every book the user can see, by path: those in the library, and
+    /// those that are gone but have a place or history.
+    fn titles(&self, found: &[FoundBook]) -> Result<HashMap<String, String>> {
+        let in_library: HashSet<&str> = found.iter().map(|book| book.path.as_str()).collect();
+        let saved = self.store.books()?;
+        let gone = saved.iter().filter(|book| {
+            !in_library.contains(book.path.as_str())
+                && (book.position > Position::START || book.has_chunk)
+        });
+        let books: Vec<(&str, &str)> = found
+            .iter()
+            .map(|book| (book.title.as_str(), book.path.as_str()))
+            .chain(gone.map(|book| (book.title.as_str(), book.path.as_str())))
+            .collect();
+        Ok(titles_by_path(&books))
+    }
+
+    /// Finds a book in the library and brings it up to date.
+    /// Returns the library folder, the book's unique title, and the book.
+    fn find(
+        &mut self,
+        query: &str,
+        mut measuring: impl FnMut(&str),
+    ) -> Result<(PathBuf, String, Synced)> {
+        let (root, scan) = self.scan_with_tags()?;
+        let gone = self.moved_away(&scan.books)?;
+        let titles = self.titles(&scan.books)?;
+        let found = pick(query, scan.books.iter().collect(), |book| Names {
+            unique: &titles[&book.path],
+            title: &book.title,
+            path: &book.path,
+        })?;
+        let title = &titles[&found.path];
+        let synced = self.sync(&root, found, &gone, || measuring(title))?;
+        // Following a moved book can free up a title.
+        let title = self.titles(&scan.books)?.remove(&found.path);
+        Ok((root, title.unwrap_or_default(), synced))
     }
 
     /// Books that were started, but whose files are no longer where they were.
@@ -313,8 +414,49 @@ impl App {
         Ok(books)
     }
 
-    fn find_saved(&self, query: &str) -> Result<Book> {
-        pick(query, self.store.books()?, |book| &book.title)
+    /// The [`Self::missing`] books that may have moved. When a folder of discs becomes one
+    /// book, the discs are missing as books, but their files are still in place.
+    fn moved_away(&self, found: &[FoundBook]) -> Result<Vec<Book>> {
+        let in_library: HashSet<&str> = found
+            .iter()
+            .flat_map(|book| &book.files)
+            .map(|file| file.path.as_str())
+            .collect();
+        let mut gone = Vec::new();
+        for book in self.missing(found)? {
+            let files = self.store.files(book.id)?;
+            if files.iter().all(|f| !in_library.contains(f.path.as_str())) {
+                gone.push(book);
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Finds a book that was used before, with its unique title. It may be missing, and so
+    /// may the whole library.
+    fn find_saved(&self, query: &str) -> Result<(String, Book)> {
+        let mut saved = self.store.books()?;
+        let titles = match self.scan() {
+            Ok((_, mut scan)) => {
+                // Without reading new tags, titles are as they were last shown.
+                use_albums(&mut scan.books, &self.store.albums()?);
+                self.titles(&scan.books)?
+            }
+            Err(_) => {
+                let books: Vec<_> = saved
+                    .iter()
+                    .map(|book| (book.title.as_str(), book.path.as_str()))
+                    .collect();
+                titles_by_path(&books)
+            }
+        };
+        saved.retain(|book| titles.contains_key(&book.path));
+        let book = pick(query, saved.iter().collect(), |book| Names {
+            unique: &titles[&book.path],
+            title: &book.title,
+            path: &book.path,
+        })?;
+        Ok((titles[&book.path].clone(), book.clone()))
     }
 
     /// Brings the stored file list up to date, measuring only what changed.
@@ -322,8 +464,8 @@ impl App {
         &mut self,
         root: &Path,
         found: &FoundBook,
-        missing: &[Book],
-        measuring: &mut impl FnMut(&str),
+        gone: &[Book],
+        measuring: impl FnOnce(),
     ) -> Result<Synced> {
         let book = self.store.book(&found.path, &found.title)?;
         let stored = self.store.files(book.id)?;
@@ -333,37 +475,31 @@ impl App {
             .collect();
 
         let mut current = Vec::new();
-        for path in &found.files {
-            let absolute = root.join(path);
-            let metadata = std::fs::metadata(&absolute).map_err(Error::io(&absolute))?;
-            let modified_ms = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |age| age.as_millis() as i64);
+        for file in &found.files {
+            let (size_bytes, modified_ms) = size_and_date(&root.join(&file.path))?;
             let duration = known
-                .get(path.as_str())
-                .filter(|k| k.size_bytes == metadata.len() && k.modified_ms == modified_ms)
+                .get(file.path.as_str())
+                .filter(|k| k.size_bytes == size_bytes && k.modified_ms == modified_ms)
                 .map(|k| k.duration);
-            current.push((path, metadata.len(), modified_ms, duration));
+            current.push((file, size_bytes, modified_ms, duration));
         }
         if current.len() == stored.len() && current.iter().all(|file| file.3.is_some()) {
-            return self.finish_sync(book, stored, false, missing);
+            return self.finish_sync(book, stored, false, gone);
         }
 
-        measuring(&found.title);
-        let probes = parallel(&current, |(path, _, _, duration)| {
-            probe::probe(&self.tools, &root.join(path), *duration)
+        measuring();
+        let probes = parallel(&current, |(file, _, _, duration)| {
+            probe::probe(&self.tools, &root.join(&file.path), *duration)
         });
-        let mut files: Vec<(String, Probe, (u64, i64))> = Vec::new();
-        for ((path, size, modified, _), probe) in current.into_iter().zip(probes) {
-            files.push((path.clone(), probe?, (size, modified)));
+        let mut files: Vec<(FoundFile, Probe, (u64, i64))> = Vec::new();
+        for ((file, size, modified, _), probe) in current.into_iter().zip(probes) {
+            files.push((file.clone(), probe?, (size, modified)));
         }
         library::sort_files(&mut files);
         let files: Vec<BookFile> = files
             .into_iter()
-            .map(|(path, probe, (size_bytes, modified_ms))| BookFile {
-                path,
+            .map(|(file, probe, (size_bytes, modified_ms))| BookFile {
+                path: file.path,
                 size_bytes,
                 modified_ms,
                 duration: probe.duration,
@@ -375,7 +511,7 @@ impl App {
         };
         let changed = !stored.is_empty() && layout(&stored) != layout(&files);
         self.store.replace_files(book.id, &files)?;
-        self.finish_sync(book, files, changed, missing)
+        self.finish_sync(book, files, changed, gone)
     }
 
     /// If this is a missing book in a new place, continues its history here.
@@ -384,7 +520,7 @@ impl App {
         mut book: Book,
         files: Vec<BookFile>,
         changed: bool,
-        missing: &[Book],
+        gone: &[Book],
     ) -> Result<Synced> {
         let mut moved = false;
         if book.position == Position::START {
@@ -392,7 +528,7 @@ impl App {
                 files.iter().map(|f| (f.size_bytes, f.duration)).collect()
             };
             let mut same = Vec::new();
-            for old in missing {
+            for old in gone {
                 if audio(&self.store.files(old.id)?) == audio(&files) {
                     same.push(old);
                 }
@@ -404,6 +540,7 @@ impl App {
                 book = Book {
                     id: old.id,
                     position: old.position,
+                    has_chunk: old.has_chunk,
                     ..book
                 };
                 self.store.replace_files(book.id, &files)?;
@@ -431,26 +568,86 @@ fn existing_dir(dir: &Path) -> Result<PathBuf> {
     Ok(absolute.components().collect())
 }
 
-/// Picks the item whose title equals the query, or else the only one containing it.
-fn pick<T>(query: &str, items: Vec<T>, title: impl Fn(&T) -> &str) -> Result<T> {
-    let wanted = query.trim().to_lowercase();
-    let (mut exact, mut partial) = (Vec::new(), Vec::new());
-    for item in items {
-        let title = title(&item).to_lowercase();
-        if title == wanted {
-            exact.push(item);
-        } else if !wanted.is_empty() && title.contains(&wanted) {
-            partial.push(item);
+/// Used to notice that a file changed.
+fn size_and_date(path: &Path) -> Result<(u64, i64)> {
+    let metadata = std::fs::metadata(path).map_err(Error::io(path))?;
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |age| age.as_millis() as i64);
+    Ok((metadata.len(), modified_ms))
+}
+
+/// Titles books by their album tag, where all files agree on it.
+fn use_albums(books: &mut [FoundBook], albums: &HashMap<String, Album>) {
+    for book in books {
+        let tags = book
+            .files
+            .iter()
+            .map(|file| albums.get(&file.path)?.name.as_deref());
+        if let Some(album) = library::common_album(tags) {
+            book.title = album.to_owned();
         }
     }
-    let mut matches = if exact.is_empty() { partial } else { exact };
+}
+
+/// Gives books, passed as title and path, unique titles.
+fn titles_by_path(books: &[(&str, &str)]) -> HashMap<String, String> {
+    books
+        .iter()
+        .map(|(_, path)| (*path).to_owned())
+        .zip(library::unique_titles(books))
+        .collect()
+}
+
+/// What a book can be found by.
+struct Names<'a> {
+    /// As shown to the user.
+    unique: &'a str,
+    /// Without what was added to make it unique.
+    title: &'a str,
+    path: &'a str,
+}
+
+/// Picks the item whose unique title equals the query, or else the only one whose plain
+/// title or path equals it, or else the only one whose title or path contains it.
+fn pick<'a, T>(query: &str, items: Vec<T>, names: impl Fn(&T) -> Names<'a>) -> Result<T> {
+    let wanted = query.trim().to_lowercase();
+    let wanted_path = library::with_slashes(&wanted);
+    let mut matches: [Vec<(String, T)>; 3] = Default::default();
+    for item in items {
+        let names = names(&item);
+        let unique = names.unique.to_lowercase();
+        let path = library::with_slashes(names.path).to_lowercase();
+        let rank = if wanted.is_empty() {
+            continue;
+        } else if unique == wanted {
+            0
+        } else if names.title.trim().to_lowercase() == wanted || path == wanted_path {
+            1
+        } else if unique.contains(&wanted) || path.contains(&wanted_path) {
+            2
+        } else {
+            continue;
+        };
+        matches[rank].push((names.unique.to_owned(), item));
+    }
+    let mut matches = matches
+        .into_iter()
+        .find(|matches| !matches.is_empty())
+        .unwrap_or_default();
     match matches.len() {
         0 => Err(Error::NoSuchBook(query.into())),
-        1 => Ok(matches.remove(0)),
-        _ => Err(Error::AmbiguousBook {
-            query: query.into(),
-            titles: matches.iter().map(|item| title(item).to_owned()).collect(),
-        }),
+        1 => Ok(matches.remove(0).1),
+        _ => {
+            let mut titles: Vec<_> = matches.into_iter().map(|(title, _)| title).collect();
+            titles.sort_by(|a, b| library::natural_cmp(a, b));
+            Err(Error::AmbiguousBook {
+                query: query.into(),
+                titles,
+            })
+        }
     }
 }
 
@@ -458,14 +655,43 @@ fn pick<T>(query: &str, items: Vec<T>, title: impl Fn(&T) -> &str) -> Result<T> 
 mod tests {
     use super::*;
 
+    /// Picks from books given as unique title, plain title and path. Returns the path.
+    fn pick_path(query: &str, books: &[[&'static str; 3]]) -> Result<&'static str> {
+        let names = |book: &[&'static str; 3]| Names {
+            unique: book[0],
+            title: book[1],
+            path: book[2],
+        };
+        pick(query, books.to_vec(), names).map(|book| book[2])
+    }
+
     #[test]
     fn picks_books_by_part_of_the_title() {
-        let books = || vec!["Dune", "Dune Messiah", "Dracula"];
-        let pick = |query| pick(query, books(), |title| title);
+        let books = ["Dune", "Dune Messiah", "Dracula"].map(|title| [title; 3]);
+        let pick = |query| pick_path(query, &books);
         assert_eq!(pick("dune").unwrap(), "Dune");
         assert_eq!(pick("mess").unwrap(), "Dune Messiah");
         assert!(matches!(pick("d"), Err(Error::AmbiguousBook { .. })));
         assert!(matches!(pick("emma"), Err(Error::NoSuchBook(_))));
         assert!(matches!(pick(""), Err(Error::NoSuchBook(_))));
+    }
+
+    #[test]
+    fn picks_books_by_path_and_unique_title() {
+        let books = [
+            ["CD1 (Series A)", "CD1", "Series A/CD1"],
+            ["CD1 (Series B)", "CD1", "Series B/CD1"],
+            ["CD10", "CD10", "Series C/CD10"],
+            ["Album", "Album", "Series C/CD1"],
+        ];
+        let pick = |query| pick_path(query, &books);
+        assert_eq!(pick("series a").unwrap(), "Series A/CD1");
+        assert_eq!(pick("CD1 (Series B)").unwrap(), "Series B/CD1");
+        // The whole path, although it is also the start of another one.
+        assert_eq!(pick("Series C/CD1").unwrap(), "Series C/CD1");
+        let Err(Error::AmbiguousBook { titles, .. }) = pick("cd1") else {
+            panic!("two books have this title");
+        };
+        assert_eq!(titles, ["CD1 (Series A)", "CD1 (Series B)"]);
     }
 }

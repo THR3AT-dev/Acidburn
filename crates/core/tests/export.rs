@@ -583,3 +583,199 @@ fn a_moved_book_keeps_its_place_and_history() {
     setup.app.undo("new name").unwrap();
     assert_eq!(setup.position("New Name"), 0);
 }
+
+/// Makes a tone in `library`, with tags such as `album=Name`.
+fn make_tone(library: &Path, name: &str, seconds: u32, tags: &[&str]) {
+    let path = library.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let source = format!("sine=d={seconds}");
+    let mut args = vec!["-f", "lavfi", "-i", &source];
+    args.extend(tags.iter().flat_map(|tag| ["-metadata", tag]));
+    args.push(path.to_str().unwrap());
+    ffmpeg(&args);
+}
+
+fn titles(setup: &mut Setup) -> Vec<String> {
+    let listing = setup.app.list(|_| ()).unwrap();
+    assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+    listing.books.into_iter().map(|book| book.title).collect()
+}
+
+fn output_name(exported: &Exported) -> String {
+    let name = exported.chunk.files[0].file_name().unwrap();
+    name.to_str().unwrap().to_owned()
+}
+
+#[test]
+fn books_with_the_same_name_can_each_be_used() {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "Series A/CD1/1.mp3", 20, &[]);
+    make_tone(library.path(), "Series B/CD1/1.mp3", 30, &[]);
+    let mut setup = Setup::new(library.path());
+
+    // This works before anything was listed or measured.
+    let a = setup.next("Series A", 5_000).unwrap();
+    assert_eq!(a.title, "CD1 (Series A)");
+    let b = setup.next("series b/cd1", 5_000).unwrap();
+    assert_ne!(output_name(&a), output_name(&b));
+    assert!(a.chunk.files[0].is_file() && b.chunk.files[0].is_file());
+    match setup.next("cd1", 5_000) {
+        Err(Error::AmbiguousBook { titles, .. }) => {
+            assert_eq!(titles, ["CD1 (Series A)", "CD1 (Series B)"]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let listed = titles(&mut setup);
+    assert_eq!(listed, ["CD1 (Series A)", "CD1 (Series B)"]);
+    for (title, total) in listed.iter().zip([20_000, 30_000]) {
+        let start = Position::from_ms(1_000);
+        let status = setup.app.set_position(title, start, |_| ()).unwrap();
+        assert!(status.total.as_ms().abs_diff(total) < 100);
+        assert_eq!(status.title, *title);
+        assert_eq!(setup.next(title, 5_000).unwrap().title, *title);
+        let heard = Length::from_ms(2_000);
+        let (shown, position) = setup.app.listened(title, heard).unwrap();
+        assert_eq!((shown, position.as_ms()), (title.clone(), 3_000));
+        assert_eq!(setup.app.undo(title).unwrap().0, *title);
+        assert_eq!(setup.position(title), 1_000);
+    }
+
+    // A missing book is told apart as well, and undo works without the library.
+    let hidden = library.path().join(".hidden");
+    std::fs::rename(library.path().join("Series A"), &hidden).unwrap();
+    let listing = setup.app.list(|_| ()).unwrap();
+    assert_eq!(listing.missing[0].0, "CD1 (Series A)");
+    assert_eq!(listing.books[0].title, "CD1 (Series B)");
+    assert_eq!(setup.next("cd1", 1_000).unwrap().title, "CD1 (Series B)");
+    std::fs::remove_dir_all(library.path()).unwrap();
+    assert_eq!(setup.app.undo("CD1 (Series A)").unwrap().1.number, 1);
+}
+
+#[test]
+fn disc_folders_play_as_one_book() {
+    let library = tempfile::tempdir().unwrap();
+    // Each disc counts from 1, and only the tags give the order within the second.
+    for (name, seconds, track) in [
+        ("Book/CD1/a.mp3", 5, "track=1"),
+        ("Book/CD1/b.mp3", 6, "track=2"),
+        ("Book/CD 2/z.mp3", 7, "track=1"),
+        ("Book/CD 2/y.mp3", 8, "track=2"),
+        ("Series/Book 1/1.mp3", 5, "track=1"),
+        ("Series/Book 2/1.mp3", 5, "track=1"),
+    ] {
+        make_tone(library.path(), name, seconds, &[track]);
+    }
+    let mut setup = Setup::new(library.path());
+    let listing = setup.app.list(|_| ()).unwrap();
+    let titles: Vec<_> = listing.books.iter().map(|b| b.title.as_str()).collect();
+    assert_eq!(titles, ["Book", "Book 1", "Book 2"]);
+    let files: Vec<_> = listing.books[0]
+        .files
+        .iter()
+        .map(|file| file.replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            "Book/CD1/a.mp3",
+            "Book/CD1/b.mp3",
+            "Book/CD 2/z.mp3",
+            "Book/CD 2/y.mp3"
+        ]
+    );
+    assert!(listing.books[0].total.as_ms().abs_diff(26_000) < 300);
+    let chunk = setup.next("book", 20_000).unwrap().chunk;
+    assert_eq!(chunk.end.as_ms(), 20_000);
+}
+
+/// The place in one disc says nothing about the place in the joined book.
+#[test]
+fn a_place_in_a_disc_is_not_given_to_the_joined_book() {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "Book/CD1/1.mp3", 10, &[]);
+    let mut setup = Setup::new(library.path());
+    setup.next("cd1", 5_000).unwrap();
+    make_tone(library.path(), "Book/CD2/1.mp3", 10, &[]);
+    let listing = setup.app.list(|_| ()).unwrap();
+    assert_eq!(listing.books.len(), 1);
+    assert_eq!(listing.books[0].title, "Book");
+    assert_eq!(listing.books[0].position, Position::START);
+    let kept = ("CD1".to_owned(), Position::from_ms(5_000));
+    assert_eq!(listing.missing, [kept]);
+
+    // Nor does it go to an identical disc elsewhere, as this one did not move.
+    let copy = library.path().join("Other");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::copy(library.path().join("Book/CD1/1.mp3"), copy.join("1.mp3")).unwrap();
+    assert_eq!(setup.position("Other"), 0);
+    let listing = setup.app.list(|_| ()).unwrap();
+    assert_eq!(listing.missing.len(), 1);
+}
+
+#[test]
+fn album_tags_give_titles_when_every_file_agrees() {
+    let library = tempfile::tempdir().unwrap();
+    for (name, tags) in [
+        ("same/1.mp3", &["album=The  Album "][..]),
+        ("same/2.mp3", &["album=The Album"]),
+        ("different/1.mp3", &["album=One"]),
+        ("different/2.mp3", &["album=Two"]),
+        ("partial/1.mp3", &["album=One"]),
+        ("partial/2.mp3", &[]),
+        ("loose.mp3", &["album=Loose Album"]),
+    ] {
+        make_tone(library.path(), name, 5, tags);
+    }
+    let mut setup = Setup::new(library.path());
+    // The first query already uses the same title as the list.
+    let first = setup.next("the album", 1_000).unwrap();
+    assert_eq!(first.title, "The Album");
+    assert!(output_name(&first).starts_with("The Album - 001 - "));
+    let expected = ["different", "Loose Album", "partial", "The Album"];
+    assert_eq!(titles(&mut setup), expected);
+    // The folder name still works, through the path.
+    assert_eq!(setup.next("same", 1_000).unwrap().title, "The Album");
+
+    // A changed tag changes the title, and the book keeps its place.
+    for name in ["same/1.mp3", "same/2.mp3"] {
+        make_tone(library.path(), name, 5, &["album=A Much Longer Album"]);
+    }
+    assert!(titles(&mut setup).contains(&"A Much Longer Album".to_owned()));
+    assert_eq!(setup.position("A Much Longer Album"), 2_000);
+    setup.app.undo("a much longer album").unwrap();
+    assert_eq!(setup.position("A Much Longer Album"), 1_000);
+}
+
+#[test]
+fn different_books_never_share_an_output_file() {
+    let library = tempfile::tempdir().unwrap();
+    let long = "A long title ".repeat(6);
+    // These are different titles, but the same once shortened or made safe.
+    let names = [
+        format!("{long}one"),
+        format!("{long}two"),
+        "x/1.mp3".into(),
+        "y/1.mp3".into(),
+    ];
+    make_tone(library.path(), &format!("{}/1.mp3", names[0]), 5, &[]);
+    make_tone(library.path(), &format!("{}/1.mp3", names[1]), 5, &[]);
+    make_tone(library.path(), &names[2], 5, &["album=What?"]);
+    make_tone(library.path(), &names[3], 5, &["album=what*"]);
+    let mut setup = Setup::new(library.path());
+    let mut outputs = std::collections::HashSet::new();
+    for title in titles(&mut setup) {
+        let exported = setup.next(&title, 2_000).unwrap();
+        assert!(outputs.insert(output_name(&exported).to_lowercase()));
+    }
+    assert_eq!(outputs.len(), 4);
+    let files = std::fs::read_dir(setup.dir.path().join("out")).unwrap();
+    assert_eq!(files.count(), 4);
+
+    // A new book cannot take the name of one that is gone.
+    let old = library.path().join("x");
+    std::fs::remove_dir_all(&old).unwrap();
+    make_tone(library.path(), "z/1.mp3", 9, &["album=What?"]);
+    let exported = setup.next("z", 2_000).unwrap();
+    assert!(outputs.insert(output_name(&exported).to_lowercase()));
+}

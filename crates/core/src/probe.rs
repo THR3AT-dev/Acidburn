@@ -17,28 +17,7 @@ pub struct Probe {
 
 /// Reads tags and the length. Pass `known_duration` to skip measuring.
 pub fn probe(tools: &Tools, path: &Path, known_duration: Option<Length>) -> Result<Probe> {
-    let unreadable = |reason: String| Error::Unreadable {
-        path: path.to_owned(),
-        reason,
-    };
-    let mut command = tools.ffprobe();
-    command
-        .args(["-select_streams", "a:0"])
-        .args([
-            "-show_entries",
-            "stream=codec_name:format=duration:format_tags:stream_tags",
-        ])
-        .args(["-of", "json"])
-        .arg(path);
-    let json = ffmpeg::output(command).map_err(|e| match e {
-        Error::Ffmpeg(reason) => unreadable(reason),
-        other => other,
-    })?;
-    let json: Value = serde_json::from_slice(&json).map_err(|e| unreadable(e.to_string()))?;
-    if json["streams"].as_array().is_none_or(Vec::is_empty) {
-        return Err(unreadable("it contains no audio".into()));
-    }
-
+    let json = read(tools, path)?;
     let duration = match known_duration {
         Some(duration) => duration,
         None if header_is_unreliable(path) => scan(tools, path)?,
@@ -49,13 +28,53 @@ pub fn probe(tools: &Tools, path: &Path, known_duration: Option<Length>) -> Resu
             .map_or_else(|| scan(tools, path), Ok)?,
     };
     if duration == Length::ZERO {
-        return Err(unreadable("it is empty".into()));
+        return Err(unreadable(path, "it is empty".into()));
     }
     Ok(Probe {
         duration,
         disc: tag_number(&json, &["disc", "discnumber"]),
         track: tag_number(&json, &["track", "tracknumber"]),
     })
+}
+
+/// Reads just the album tag, on one line, which is much faster than measuring.
+pub fn album(tools: &Tools, path: &Path) -> Result<Option<String>> {
+    let json = read(tools, path)?;
+    let album = tag(&json, &["album"]).unwrap_or_default();
+    let words: Vec<_> = album
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    Ok((!words.is_empty()).then(|| words.join(" ")))
+}
+
+fn unreadable(path: &Path, reason: String) -> Error {
+    Error::Unreadable {
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+/// Asks ffprobe for the tags and the length in the header.
+fn read(tools: &Tools, path: &Path) -> Result<Value> {
+    let mut command = tools.ffprobe();
+    command
+        .args(["-select_streams", "a:0"])
+        .args([
+            "-show_entries",
+            "stream=codec_name:format=duration:format_tags:stream_tags",
+        ])
+        .args(["-of", "json"])
+        .arg(path);
+    let json = ffmpeg::output(command).map_err(|e| match e {
+        Error::Ffmpeg(reason) => unreadable(path, reason),
+        other => other,
+    })?;
+    let json: Value = serde_json::from_slice(&json).map_err(|e| unreadable(path, e.to_string()))?;
+    if json["streams"].as_array().is_none_or(Vec::is_empty) {
+        return Err(unreadable(path, "it contains no audio".into()));
+    }
+    Ok(json)
 }
 
 /// These formats may store no length, leaving ffprobe to guess from the bitrate.
@@ -74,12 +93,17 @@ pub fn scan(tools: &Tools, path: &Path) -> Result<Length> {
     ffmpeg::run_with_progress(command, |_| ())
 }
 
-/// Reads tags like `3` or `3/12`. Some formats keep tags on the stream.
+/// Reads tags like `3` or `3/12`.
 fn tag_number(json: &Value, names: &[&str]) -> Option<u32> {
+    tag(json, names)?.split('/').next()?.trim().parse().ok()
+}
+
+/// Some formats keep tags on the stream.
+fn tag<'a>(json: &'a Value, names: &[&str]) -> Option<&'a str> {
     [&json["format"]["tags"], &json["streams"][0]["tags"]]
         .into_iter()
         .filter_map(Value::as_object)
         .flatten()
         .find(|(key, _)| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
-        .and_then(|(_, value)| value.as_str()?.split('/').next()?.trim().parse().ok())
+        .and_then(|(_, value)| value.as_str())
 }

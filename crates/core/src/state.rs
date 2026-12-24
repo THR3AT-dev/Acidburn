@@ -1,5 +1,6 @@
 //! Saved settings, positions and history, in SQLite.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,10 +9,10 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::options::{Ending, ExportOptions, Speed};
 use crate::time::{Length, Position};
-use crate::{Error, Result};
+use crate::{Error, Result, exporter};
 
 /// Each entry upgrades the database by one version. Never edit one that was released.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     // 1: first version
     "
 CREATE TABLE settings (
@@ -62,6 +63,19 @@ ALTER TABLE chunks DROP COLUMN output_path;
 ALTER TABLE chunks ADD COLUMN speed_percent INTEGER NOT NULL DEFAULT 100
   CHECK (speed_percent > 0);
 ",
+    // 4: titles from album tags, and output names that belong to one book
+    "
+CREATE TABLE albums (
+  path        TEXT PRIMARY KEY,
+  size_bytes  INTEGER NOT NULL,
+  modified_ms INTEGER NOT NULL,
+  album       TEXT
+);
+CREATE TABLE output_names (
+  name    TEXT PRIMARY KEY,
+  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE
+);
+",
 ];
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
@@ -77,9 +91,20 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Book {
     pub id: i64,
+    /// The folder or file name, or the album tag. Other books may have the same one.
     pub title: String,
     pub path: String,
     pub position: Position,
+    /// Whether there is a chunk that can be undone.
+    pub has_chunk: bool,
+}
+
+/// The album tag of a file, as it was when the file had this size and date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Album {
+    pub size_bytes: u64,
+    pub modified_ms: i64,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,9 +217,7 @@ impl Store {
     }
 
     pub fn books(&self) -> Result<Vec<Book>> {
-        let mut query = self
-            .db
-            .prepare("SELECT id, title, path, position_ms FROM books")?;
+        let mut query = self.db.prepare(SELECT_BOOK)?;
         let books = query
             .query_map([], read_book)?
             .collect::<rusqlite::Result<_>>()?;
@@ -202,19 +225,19 @@ impl Store {
     }
 
     /// Returns the book stored for `path`, adding it at the start if it is new.
+    /// Updates its title if that is different now.
     pub fn book(&mut self, path: &str, title: &str) -> Result<Book> {
         self.db.execute(
             &format!(
                 "INSERT INTO books (title, path, updated_at) VALUES (?1, ?2, {NOW})
-                 ON CONFLICT (path) DO NOTHING"
+                 ON CONFLICT (path) DO UPDATE SET title = excluded.title
+                 WHERE title <> excluded.title"
             ),
             [title, path],
         )?;
-        Ok(self.db.query_row(
-            "SELECT id, title, path, position_ms FROM books WHERE path = ?1",
-            [path],
-            read_book,
-        )?)
+        Ok(self
+            .db
+            .query_row(&format!("{SELECT_BOOK} WHERE path = ?1"), [path], read_book)?)
     }
 
     /// Points the history of `old`, whose files are gone, at the place of `new`.
@@ -238,6 +261,86 @@ impl Store {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The album tags read so far, by file path.
+    pub fn albums(&self) -> Result<HashMap<String, Album>> {
+        let mut query = self
+            .db
+            .prepare("SELECT path, size_bytes, modified_ms, album FROM albums")?;
+        let albums = query
+            .query_map([], |row| {
+                let album = Album {
+                    size_bytes: row.get(1)?,
+                    modified_ms: row.get(2)?,
+                    name: row.get(3)?,
+                };
+                Ok((row.get(0)?, album))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(albums)
+    }
+
+    pub fn save_albums(&mut self, albums: &[(String, Album)]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for (path, album) in albums {
+            tx.execute(
+                "INSERT OR REPLACE INTO albums (path, size_bytes, modified_ms, album)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![path, album.size_bytes, album.modified_ms, album.name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns `wanted`, with a number added if another book has ever used that name for its
+    /// output files. From then on the name belongs to this book. Case is ignored, as it is
+    /// on most players.
+    pub fn claim_output_name(&mut self, book_id: i64, wanted: &str) -> Result<String> {
+        let key = |name: &str| name.to_uppercase().to_lowercase();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Files from before version 4 did not claim their names.
+        let used_by_others = tx
+            .prepare(
+                "SELECT chunk_files.path FROM chunk_files JOIN chunks ON chunks.id = chunk_id
+                 WHERE book_id <> ?1",
+            )?
+            .query_map([book_id], |row| row.get::<_, String>(0))?
+            .filter_map(|path| match path {
+                Ok(path) => exporter::name_in_path(Path::new(&path)).map(|name| Ok(key(name))),
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<rusqlite::Result<HashSet<String>>>()?;
+        let mut number = 1;
+        let name = loop {
+            let name = match number {
+                1 => wanted.to_owned(),
+                _ => format!("{wanted} ({number})"),
+            };
+            let owner = tx
+                .query_row(
+                    "SELECT book_id FROM output_names WHERE name = ?1",
+                    [key(&name)],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            match owner {
+                Some(owner) if owner == book_id => break name,
+                None if !used_by_others.contains(&key(&name)) => {
+                    tx.execute(
+                        "INSERT INTO output_names (name, book_id) VALUES (?1, ?2)",
+                        params![key(&name), book_id],
+                    )?;
+                    break name;
+                }
+                _ => number += 1,
+            }
+        };
+        tx.commit()?;
+        Ok(name)
     }
 
     /// The book's files, in listening order.
@@ -414,12 +517,16 @@ impl FromSql for Length {
     }
 }
 
+const SELECT_BOOK: &str = "SELECT id, title, path, position_ms, EXISTS (
+    SELECT 1 FROM chunks WHERE book_id = books.id AND undone_at IS NULL) FROM books";
+
 fn read_book(row: &Row) -> rusqlite::Result<Book> {
     Ok(Book {
         id: row.get(0)?,
         title: row.get(1)?,
         path: row.get(2)?,
         position: row.get(3)?,
+        has_chunk: row.get(4)?,
     })
 }
 
@@ -548,6 +655,71 @@ mod tests {
         assert_eq!(last.speed, Speed::NORMAL);
         let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
         assert_eq!(version(&backup).unwrap(), 1);
+    }
+
+    #[test]
+    fn upgrades_a_version_3_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acidburn.db");
+        let old = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..3] {
+            old.execute_batch(migration).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO books VALUES (7, 'CD1', 'Book/CD1', 1000, 'then');
+             INSERT INTO books VALUES (8, 'CD1', 'Other/CD1', 0, 'then');
+             INSERT INTO book_files VALUES (7, 0, 'Book/CD1/1.mp3', 5, 6, 9000);
+             INSERT INTO chunks VALUES (3, 7, 1, 0, 1000, 0, 'then', NULL, 125);
+             INSERT INTO chunk_files VALUES (3, 1, 'out/CD1 - 001 - 00h00m00s-00h00m01s.mp3');
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(old);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(version(&store.db).unwrap(), 4);
+        let book = store.book("Book/CD1", "CD1").unwrap();
+        assert_eq!(
+            (book.id, book.position, book.has_chunk),
+            (7, ms(1_000), true)
+        );
+        assert_eq!(store.files(7).unwrap()[0].duration, Length::from_ms(9_000));
+        assert_eq!(store.last_chunk(7).unwrap().unwrap().number, 1);
+        assert!(store.albums().unwrap().is_empty());
+        // The old file still belongs to the first book.
+        assert_eq!(store.claim_output_name(8, "cd1").unwrap(), "cd1 (2)");
+        assert_eq!(store.claim_output_name(7, "CD1").unwrap(), "CD1");
+        let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
+        assert_eq!(version(&backup).unwrap(), 3);
+    }
+
+    #[test]
+    fn output_names_belong_to_one_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let one = store.book("one", "Same").unwrap().id;
+        let two = store.book("two", "Same").unwrap().id;
+        let three = store.book("three", "Same (2)").unwrap().id;
+        for _ in 0..2 {
+            assert_eq!(store.claim_output_name(one, "Same").unwrap(), "Same");
+            assert_eq!(store.claim_output_name(two, "SAME").unwrap(), "SAME (2)");
+            let third = store.claim_output_name(three, "Same (2)").unwrap();
+            assert_eq!(third, "Same (2) (2)");
+        }
+        // A new title does not give up the old name, whose files may still be there.
+        assert_eq!(store.claim_output_name(one, "New").unwrap(), "New");
+        assert_eq!(store.claim_output_name(two, "Same").unwrap(), "Same (2)");
+    }
+
+    #[test]
+    fn titles_follow_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let old = store.book("one", "Folder").unwrap();
+        store.set_position(old.id, ms(5)).unwrap();
+        let new = store.book("one", "Album").unwrap();
+        assert_eq!((new.id, new.position), (old.id, ms(5)));
+        assert_eq!(new.title, "Album");
     }
 
     #[test]

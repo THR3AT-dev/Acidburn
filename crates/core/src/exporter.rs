@@ -18,6 +18,8 @@ const TEMP_SUFFIX: &str = ".part";
 pub struct Export<'a> {
     pub tools: &'a Tools,
     pub title: &'a str,
+    /// What the file names start with. See [`safe_file_name`] and `Store::claim_output_name`.
+    pub output_name: &'a str,
     pub number: u32,
     /// One file is made for each.
     pub parts: &'a [Plan],
@@ -114,7 +116,7 @@ impl Export<'_> {
         let (first, last) = (&self.parts[0], &self.parts[self.parts.len() - 1]);
         let name = format!(
             "{} - {:03} - {}-{}",
-            safe_file_name(self.title),
+            self.output_name,
             self.number,
             file_name_time(first.start),
             file_name_time(last.end)
@@ -127,6 +129,18 @@ impl Export<'_> {
         let width = count.to_string().len().max(2);
         format!("{name} - part {:0width$} of {count:0width$}.mp3", index + 1)
     }
+}
+
+/// The part of a file name made by [`Export::file_name`] that belongs to the book.
+pub fn name_in_path(path: &Path) -> Option<&str> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".mp3")?;
+    let (mut rest, mut last) = stem.rsplit_once(" - ")?;
+    if last.starts_with("part ") {
+        (rest, last) = rest.rsplit_once(" - ")?;
+    }
+    let (name, number) = rest.rsplit_once(" - ")?;
+    let is_export = last.contains('-') && number.parse::<u32>().is_ok();
+    is_export.then_some(name)
 }
 
 /// Removes itself unless it was renamed first.
@@ -167,7 +181,7 @@ fn remove_abandoned_files(dir: &Path) {
 }
 
 /// Replaces characters that Windows or FAT-formatted players do not allow.
-fn safe_file_name(title: &str) -> String {
+pub fn safe_file_name(title: &str) -> String {
     let name: String = title
         .chars()
         .map(|c| match c {
@@ -185,6 +199,21 @@ fn safe_file_name(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_book_in_an_exported_file_name() {
+        for (path, name) in [
+            ("out/Dune - 001 - 00h00m00s-01h00m00s.mp3", Some("Dune")),
+            (
+                "A - 002 - B - 1000 - 09h00m00s-10h00m00s - part 02 of 10.mp3",
+                Some("A - 002 - B"),
+            ),
+            ("Dune.mp3", None),
+            ("Dune - part 1 - x.mp3", None),
+        ] {
+            assert_eq!(name_in_path(Path::new(path)), name);
+        }
+    }
 
     #[test]
     fn file_names_are_safe_everywhere() {
