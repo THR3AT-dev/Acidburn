@@ -1,6 +1,6 @@
 //! Core logic for Acidburn: everything except the user interface.
 //!
-//! See `handover.md` for the design. [`App`] is the entry point for user interfaces.
+//! [`App`] is the entry point for user interfaces.
 
 mod app;
 mod cancel;
