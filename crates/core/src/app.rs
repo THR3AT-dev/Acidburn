@@ -11,7 +11,7 @@ use crate::ffmpeg::Tools;
 use crate::library::{self, FoundBook};
 use crate::probe::{self, Probe};
 use crate::state::{Book, BookFile, Chunk, Settings, Store};
-use crate::time::clock;
+use crate::time::{Length, Position};
 use crate::{Error, Result, planner};
 
 pub struct App {
@@ -22,8 +22,8 @@ pub struct App {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookStatus {
     pub title: String,
-    pub position_ms: u64,
-    pub total_ms: u64,
+    pub position: Position,
+    pub total: Length,
     /// File names, in listening order.
     pub files: Vec<String>,
     /// The files changed since last time, so the position may be off.
@@ -31,8 +31,12 @@ pub struct BookStatus {
 }
 
 impl BookStatus {
+    pub fn remaining(&self) -> Length {
+        (Position::START + self.total).since(self.position)
+    }
+
     pub fn is_finished(&self) -> bool {
-        planner::is_finished(self.position_ms, self.total_ms)
+        planner::is_finished(self.position, self.total)
     }
 }
 
@@ -40,7 +44,7 @@ impl BookStatus {
 pub struct Listing {
     pub books: Vec<BookStatus>,
     /// Books with a saved place whose files are not in the library: title and position.
-    pub missing: Vec<(String, u64)>,
+    pub missing: Vec<(String, Position)>,
     /// Things that could not be used, with the reason.
     pub problems: Vec<String>,
 }
@@ -49,7 +53,13 @@ pub struct Listing {
 pub struct Exported {
     pub title: String,
     pub chunk: Chunk,
-    pub total_ms: u64,
+    pub total: Length,
+}
+
+impl Exported {
+    pub fn is_end_of_book(&self) -> bool {
+        self.chunk.end == Position::START + self.total
+    }
 }
 
 struct Synced {
@@ -59,8 +69,8 @@ struct Synced {
 }
 
 impl Synced {
-    fn total_ms(&self) -> u64 {
-        self.files.iter().map(|file| file.duration_ms).sum()
+    fn total(&self) -> Length {
+        self.files.iter().map(|file| file.duration).sum()
     }
 }
 
@@ -119,9 +129,9 @@ impl App {
         for found in &scan.books {
             match self.sync(&root, found, &mut measuring) {
                 Ok(synced) => listing.books.push(BookStatus {
-                    total_ms: synced.total_ms(),
+                    total: synced.total(),
                     title: synced.book.title,
-                    position_ms: synced.book.position_ms,
+                    position: synced.book.position,
                     files: synced.files.into_iter().map(|file| file.path).collect(),
                     files_changed: synced.changed,
                 }),
@@ -135,9 +145,9 @@ impl App {
             .store
             .books()?
             .into_iter()
-            .filter(|book| book.position_ms > 0)
+            .filter(|book| book.position > Position::START)
             .filter(|book| scan.books.iter().all(|found| found.path != book.path))
-            .map(|book| (book.title, book.position_ms))
+            .map(|book| (book.title, book.position))
             .collect();
         Ok(listing)
     }
@@ -145,34 +155,34 @@ impl App {
     pub fn set_position(
         &mut self,
         query: &str,
-        position_ms: u64,
+        position: Position,
         mut measuring: impl FnMut(&str),
     ) -> Result<BookStatus> {
         let (root, found) = self.find(query)?;
         let synced = self.sync(&root, &found, &mut measuring)?;
-        let total_ms = synced.total_ms();
-        if position_ms > total_ms {
+        let total = synced.total();
+        if position > Position::START + total {
             return Err(Error::PastEnd {
-                position: clock(position_ms),
-                length: clock(total_ms),
+                position,
+                length: total,
             });
         }
-        self.store.set_position(synced.book.id, position_ms)?;
+        self.store.set_position(synced.book.id, position)?;
         Ok(BookStatus {
             title: synced.book.title,
-            position_ms,
-            total_ms,
+            position,
+            total,
             files: synced.files.into_iter().map(|file| file.path).collect(),
             files_changed: false,
         })
     }
 
-    /// Exports the next `length_ms` of a book and moves its position to the end of it.
+    /// Exports the next `length` of a book and moves its position to the end of it.
     /// `progress` receives the fraction done, from 0 to 1.
     pub fn export_next(
         &mut self,
         query: &str,
-        length_ms: u64,
+        length: Length,
         mut measuring: impl FnMut(&str),
         mut progress: impl FnMut(f64),
     ) -> Result<Exported> {
@@ -184,23 +194,20 @@ impl App {
         let (root, found) = self.find(query)?;
         let synced = self.sync(&root, &found, &mut measuring)?;
         let title = synced.book.title.clone();
-        let position_ms = synced.book.position_ms;
-        if synced.changed && position_ms > 0 {
-            return Err(Error::FilesChanged {
-                title,
-                position: clock(position_ms),
-            });
+        let position = synced.book.position;
+        if synced.changed && position > Position::START {
+            return Err(Error::FilesChanged { title, position });
         }
 
-        let durations: Vec<u64> = synced.files.iter().map(|file| file.duration_ms).collect();
-        let plan = planner::plan(&durations, position_ms, length_ms)
+        let durations: Vec<Length> = synced.files.iter().map(|file| file.duration).collect();
+        let plan = planner::plan(&durations, position, length)
             .ok_or_else(|| Error::Finished(title.clone()))?;
         let number = self
             .store
             .last_chunk(synced.book.id)?
             .map_or(1, |chunk| chunk.number + 1);
         let files: Vec<PathBuf> = synced.files.iter().map(|f| root.join(&f.path)).collect();
-        let chunk_ms = plan.end_ms - plan.start_ms;
+        let chunk_length = plan.end.since(plan.start);
         let output_path = Export {
             tools: &self.tools,
             title: &title,
@@ -209,38 +216,38 @@ impl App {
             files: &files,
             output_dir: &output_dir,
         }
-        .run(|done| progress((done as f64 / chunk_ms as f64).min(1.0)))?;
+        .run(|done| progress((done.as_ms() as f64 / chunk_length.as_ms() as f64).min(1.0)))?;
 
         let chunk = Chunk {
             number,
-            start_ms: plan.start_ms,
-            end_ms: plan.end_ms,
-            previous_position_ms: position_ms,
+            start: plan.start,
+            end: plan.end,
+            previous_position: position,
             output_path,
         };
         self.store.record_chunk(synced.book.id, &chunk)?;
         Ok(Exported {
             title,
             chunk,
-            total_ms: synced.total_ms(),
+            total: synced.total(),
         })
     }
 
-    /// Records that only the first `heard_ms` of the last chunk was heard.
+    /// Records that only the first `heard` of the last chunk was heard.
     /// Returns the title and the new position.
-    pub fn listened(&mut self, query: &str, heard_ms: u64) -> Result<(String, u64)> {
+    pub fn listened(&mut self, query: &str, heard: Length) -> Result<(String, Position)> {
         let book = self.find_saved(query)?;
         let chunk = self
             .store
             .last_chunk(book.id)?
             .ok_or_else(|| Error::NoChunks(book.title.clone()))?;
-        let length_ms = chunk.end_ms - chunk.start_ms;
-        if heard_ms > length_ms {
-            return Err(Error::LongerThanChunk(clock(length_ms)));
+        let length = chunk.length();
+        if heard > length {
+            return Err(Error::LongerThanChunk(length));
         }
-        let position_ms = chunk.start_ms + heard_ms;
-        self.store.set_position(book.id, position_ms)?;
-        Ok((book.title, position_ms))
+        let position = chunk.start + heard;
+        self.store.set_position(book.id, position)?;
+        Ok((book.title, position))
     }
 
     /// Goes back to before the last chunk. Its MP3 is left alone.
@@ -293,11 +300,11 @@ impl App {
                 .ok()
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |age| age.as_millis() as i64);
-            let duration_ms = known
+            let duration = known
                 .get(path.as_str())
                 .filter(|k| k.size_bytes == metadata.len() && k.modified_ms == modified_ms)
-                .map(|k| k.duration_ms);
-            current.push((path, metadata.len(), modified_ms, duration_ms));
+                .map(|k| k.duration);
+            current.push((path, metadata.len(), modified_ms, duration));
         }
         if current.len() == stored.len() && current.iter().all(|file| file.3.is_some()) {
             return Ok(Synced {
@@ -308,8 +315,8 @@ impl App {
         }
 
         measuring(&found.title);
-        let probes = parallel(&current, |(path, _, _, duration_ms)| {
-            probe::probe(&self.tools, &root.join(path), *duration_ms)
+        let probes = parallel(&current, |(path, _, _, duration)| {
+            probe::probe(&self.tools, &root.join(path), *duration)
         });
         let mut files: Vec<(String, Probe, (u64, i64))> = Vec::new();
         for ((path, size, modified, _), probe) in current.into_iter().zip(probes) {
@@ -322,15 +329,12 @@ impl App {
                 path,
                 size_bytes,
                 modified_ms,
-                duration_ms: probe.duration_ms,
+                duration: probe.duration,
             })
             .collect();
         // A new date alone, such as after copying, does not move the saved place.
-        let layout = |files: &[BookFile]| -> Vec<(String, u64)> {
-            files
-                .iter()
-                .map(|f| (f.path.clone(), f.duration_ms))
-                .collect()
+        let layout = |files: &[BookFile]| -> Vec<(String, Length)> {
+            files.iter().map(|f| (f.path.clone(), f.duration)).collect()
         };
         let changed = !stored.is_empty() && layout(&stored) != layout(&files);
         self.store.replace_files(book.id, &files)?;

@@ -3,8 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rusqlite::types::{Assign, FromSql, FromSqlResult, ToSql, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::time::{Length, Position};
 use crate::{Error, Result};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -56,7 +58,7 @@ pub struct Book {
     pub id: i64,
     pub title: String,
     pub path: String,
-    pub position_ms: u64,
+    pub position: Position,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,18 +66,24 @@ pub struct BookFile {
     pub path: String,
     pub size_bytes: u64,
     pub modified_ms: i64,
-    pub duration_ms: u64,
+    pub duration: Length,
 }
 
 /// One exported workout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     pub number: u32,
-    pub start_ms: u64,
-    pub end_ms: u64,
+    pub start: Position,
+    pub end: Position,
     /// Where the book was before this chunk, restored by undo.
-    pub previous_position_ms: u64,
+    pub previous_position: Position,
     pub output_path: PathBuf,
+}
+
+impl Chunk {
+    pub fn length(&self) -> Length {
+        self.end.since(self.start)
+    }
 }
 
 pub struct Store {
@@ -179,7 +187,7 @@ impl Store {
                     path: row.get(0)?,
                     size_bytes: row.get(1)?,
                     modified_ms: row.get(2)?,
-                    duration_ms: row.get(3)?,
+                    duration: row.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -198,7 +206,7 @@ impl Store {
                     file.path,
                     file.size_bytes,
                     file.modified_ms,
-                    file.duration_ms
+                    file.duration
                 ],
             )?;
         }
@@ -206,10 +214,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_position(&mut self, book_id: i64, position_ms: u64) -> Result<()> {
+    pub fn set_position(&mut self, book_id: i64, position: Position) -> Result<()> {
         self.db.execute(
             &format!("UPDATE books SET position_ms = ?2, updated_at = {NOW} WHERE id = ?1"),
-            params![book_id, position_ms],
+            params![book_id, position],
         )?;
         Ok(())
     }
@@ -230,7 +238,7 @@ impl Store {
                 "UPDATE books SET position_ms = ?2, updated_at = {NOW}
                  WHERE id = ?1 AND position_ms = ?3"
             ),
-            params![book_id, chunk.end_ms, chunk.previous_position_ms],
+            params![book_id, chunk.end, chunk.previous_position],
         )?;
         if updated != 1 {
             return Err(Error::PositionConflict);
@@ -244,9 +252,9 @@ impl Store {
             params![
                 book_id,
                 chunk.number,
-                chunk.start_ms,
-                chunk.end_ms,
-                chunk.previous_position_ms,
+                chunk.start,
+                chunk.end,
+                chunk.previous_position,
                 chunk.output_path.to_string_lossy()
             ],
         )?;
@@ -268,10 +276,35 @@ impl Store {
         )?;
         tx.execute(
             &format!("UPDATE books SET position_ms = ?2, updated_at = {NOW} WHERE id = ?1"),
-            params![book_id, chunk.previous_position_ms],
+            params![book_id, chunk.previous_position],
         )?;
         tx.commit()?;
         Ok(Some(chunk))
+    }
+}
+
+// Times are stored as whole milliseconds.
+impl ToSql for Position {
+    fn to_sql(&self, target: Assign<'_>) -> rusqlite::Result<()> {
+        self.as_ms().to_sql(target)
+    }
+}
+
+impl FromSql for Position {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        u64::column_result(value).map(Self::from_ms)
+    }
+}
+
+impl ToSql for Length {
+    fn to_sql(&self, target: Assign<'_>) -> rusqlite::Result<()> {
+        self.as_ms().to_sql(target)
+    }
+}
+
+impl FromSql for Length {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        u64::column_result(value).map(Self::from_ms)
     }
 }
 
@@ -280,7 +313,7 @@ fn read_book(row: &Row) -> rusqlite::Result<Book> {
         id: row.get(0)?,
         title: row.get(1)?,
         path: row.get(2)?,
-        position_ms: row.get(3)?,
+        position: row.get(3)?,
     })
 }
 
@@ -293,9 +326,9 @@ fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
             |row| {
                 let chunk = Chunk {
                     number: row.get(1)?,
-                    start_ms: row.get(2)?,
-                    end_ms: row.get(3)?,
-                    previous_position_ms: row.get(4)?,
+                    start: row.get(2)?,
+                    end: row.get(3)?,
+                    previous_position: row.get(4)?,
                     output_path: PathBuf::from(row.get::<_, String>(5)?),
                 };
                 Ok((row.get(0)?, chunk))
@@ -309,12 +342,16 @@ fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
 mod tests {
     use super::*;
 
+    fn ms(ms: u64) -> Position {
+        Position::from_ms(ms)
+    }
+
     fn chunk(number: u32, start_ms: u64, end_ms: u64) -> Chunk {
         Chunk {
             number,
-            start_ms,
-            end_ms,
-            previous_position_ms: start_ms,
+            start: ms(start_ms),
+            end: ms(end_ms),
+            previous_position: ms(start_ms),
             output_path: "out.mp3".into(),
         }
     }
@@ -328,11 +365,11 @@ mod tests {
             let one = store.book("one", "One").unwrap();
             let two = store.book("two", "Two").unwrap();
             store.record_chunk(one.id, &chunk(1, 0, 1_000)).unwrap();
-            store.set_position(two.id, 5_000).unwrap();
+            store.set_position(two.id, ms(5_000)).unwrap();
         }
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.book("one", "One").unwrap().position_ms, 1_000);
-        assert_eq!(store.book("two", "Two").unwrap().position_ms, 5_000);
+        assert_eq!(store.book("one", "One").unwrap().position, ms(1_000));
+        assert_eq!(store.book("two", "Two").unwrap().position, ms(5_000));
     }
 
     #[test]
@@ -343,9 +380,9 @@ mod tests {
         store.record_chunk(id, &chunk(1, 0, 1_000)).unwrap();
         store.record_chunk(id, &chunk(2, 1_000, 2_000)).unwrap();
         assert_eq!(store.undo(id).unwrap().unwrap().number, 2);
-        assert_eq!(store.book("one", "One").unwrap().position_ms, 1_000);
+        assert_eq!(store.book("one", "One").unwrap().position, ms(1_000));
         assert_eq!(store.undo(id).unwrap().unwrap().number, 1);
-        assert_eq!(store.book("one", "One").unwrap().position_ms, 0);
+        assert_eq!(store.book("one", "One").unwrap().position, ms(0));
         assert_eq!(store.undo(id).unwrap(), None);
     }
 
@@ -358,8 +395,8 @@ mod tests {
         a.record_chunk(id, &chunk(1, 0, 1_000)).unwrap();
         let second = b.record_chunk(id, &chunk(1, 0, 2_000));
         assert!(matches!(second, Err(Error::PositionConflict)));
-        assert_eq!(b.book("one", "One").unwrap().position_ms, 1_000);
-        assert_eq!(b.last_chunk(id).unwrap().unwrap().end_ms, 1_000);
+        assert_eq!(b.book("one", "One").unwrap().position, ms(1_000));
+        assert_eq!(b.last_chunk(id).unwrap().unwrap().end, ms(1_000));
     }
 
     #[test]
@@ -370,9 +407,9 @@ mod tests {
         // The end is not after the start, so the second statement fails.
         assert!(store.record_chunk(id, &chunk(1, 0, 0)).is_err());
         let mut backwards = chunk(1, 2_000, 1_000);
-        backwards.previous_position_ms = 0;
+        backwards.previous_position = ms(0);
         assert!(store.record_chunk(id, &backwards).is_err());
-        assert_eq!(store.book("one", "One").unwrap().position_ms, 0);
+        assert_eq!(store.book("one", "One").unwrap().position, ms(0));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use crate::ffmpeg::{self, Tools};
 use crate::planner::Plan;
 use crate::probe;
-use crate::time::{clock, ffmpeg_seconds, file_name_time};
+use crate::time::{Length, file_name_time};
 use crate::{Error, Result};
 
 const TEMP_PREFIX: &str = ".acidburn-";
@@ -26,7 +26,7 @@ pub struct Export<'a> {
 impl Export<'_> {
     /// Writes the chunk and returns its path. The file only appears under its
     /// final name once it is complete and has been checked.
-    pub fn run(&self, progress: impl FnMut(u64)) -> Result<PathBuf> {
+    pub fn run(&self, progress: impl FnMut(Length)) -> Result<PathBuf> {
         fs::create_dir_all(self.output_dir).map_err(Error::io(self.output_dir))?;
         remove_abandoned_files(self.output_dir);
         self.tools.check_mp3_encoder()?;
@@ -54,9 +54,9 @@ impl Export<'_> {
         command.args(["-progress", "pipe:1", "-y"]);
         for segment in &self.plan.segments {
             // Before -i, so ffmpeg jumps there instead of decoding everything up to it.
-            command.args(["-ss", &ffmpeg_seconds(segment.start_ms)]);
-            if let Some(length) = segment.length_ms {
-                command.args(["-t", &ffmpeg_seconds(length)]);
+            command.args(["-ss", &segment.offset.ffmpeg_seconds()]);
+            if let Some(length) = segment.length {
+                command.args(["-t", &length.ffmpeg_seconds()]);
             }
             command.arg("-i").arg(&self.files[segment.file]);
         }
@@ -90,15 +90,12 @@ impl Export<'_> {
     }
 
     fn check_length(&self, path: &Path) -> Result<()> {
-        let expected = self.plan.end_ms - self.plan.start_ms;
+        let expected = self.plan.end.since(self.plan.start);
         let actual = probe::scan(self.tools, path)?;
         // Each file read to its end can differ from its measured length by a few frames.
-        let tolerance = 250 + 100 * self.plan.segments.len() as u64;
+        let tolerance = Length::from_ms(250 + 100 * self.plan.segments.len() as u64);
         if actual.abs_diff(expected) > tolerance {
-            return Err(Error::WrongLength {
-                expected: clock(expected),
-                actual: clock(actual),
-            });
+            return Err(Error::WrongLength { expected, actual });
         }
         Ok(())
     }
@@ -108,8 +105,8 @@ impl Export<'_> {
             "{} - {:03} - {}-{}.mp3",
             safe_file_name(self.title),
             self.number,
-            file_name_time(self.plan.start_ms),
-            file_name_time(self.plan.end_ms)
+            file_name_time(self.plan.start),
+            file_name_time(self.plan.end)
         )
     }
 }

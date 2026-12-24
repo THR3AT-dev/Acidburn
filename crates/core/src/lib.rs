@@ -10,11 +10,12 @@ mod library;
 mod planner;
 mod probe;
 mod state;
-pub mod time;
+mod time;
 
 pub use app::{App, BookStatus, Exported, Listing};
 pub use error::{Error, Result};
 pub use state::{Chunk, Settings};
+pub use time::{Length, Position};
 
 /// Version of the Acidburn core library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::time::Length;
 use crate::{Error, Result};
 
 #[cfg(windows)]
@@ -84,9 +85,9 @@ pub fn output(mut command: Command) -> Result<Vec<u8>> {
     }
 }
 
-/// Runs ffmpeg, reporting how much audio it has written, in milliseconds.
+/// Runs ffmpeg, reporting how much audio it has written.
 /// Returns the final amount.
-pub fn run_with_progress(mut command: Command, mut progress: impl FnMut(u64)) -> Result<u64> {
+pub fn run_with_progress(mut command: Command, mut progress: impl FnMut(Length)) -> Result<Length> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -102,19 +103,19 @@ pub fn run_with_progress(mut command: Command, mut progress: impl FnMut(u64)) ->
         buffer
     });
 
-    let mut written_ms = 0;
+    let mut written = Length::ZERO;
     for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) {
         if let Some(us) = line.strip_prefix("out_time_us=")
             && let Ok(us) = us.trim().parse::<u64>()
         {
-            written_ms = (us + 500) / 1000;
-            progress(written_ms);
+            written = Length::from_ms((us + 500) / 1000);
+            progress(written);
         }
     }
     let status = child.wait().map_err(|e| Error::Ffmpeg(e.to_string()))?;
     let errors = errors.join().unwrap_or_default();
     if status.success() {
-        Ok(written_ms)
+        Ok(written)
     } else {
         Err(failure(&errors))
     }

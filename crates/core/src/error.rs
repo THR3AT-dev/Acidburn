@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::time::{Length, Position};
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -17,17 +19,17 @@ pub enum Error {
     #[error("\"{0}\" is finished. Use `acidburn set` to go back")]
     Finished(String),
     #[error("{position} is past the end of the book, which is {length} long")]
-    PastEnd { position: String, length: String },
+    PastEnd { position: Position, length: Length },
     #[error("nothing has been exported from \"{0}\" yet")]
     NoChunks(String),
     #[error("the last chunk is only {0} long")]
-    LongerThanChunk(String),
+    LongerThanChunk(Length),
     #[error(
         "the files of \"{title}\" have changed, so your saved place ({position}) may now point \
          somewhere else. Nothing was exported. Check it with `acidburn list`, correct it with \
          `acidburn set` if needed, then try again"
     )]
-    FilesChanged { title: String, position: String },
+    FilesChanged { title: String, position: Position },
     #[error(
         "the position of this book changed while the chunk was being made, so your place was \
          not updated"
@@ -48,7 +50,7 @@ pub enum Error {
     #[error("could not read the audio in {}: {reason}", path.display())]
     Unreadable { path: PathBuf, reason: String },
     #[error("the exported file is {actual} long instead of {expected}, so it was discarded")]
-    WrongLength { expected: String, actual: String },
+    WrongLength { expected: Length, actual: Length },
     #[error("the saved data was written by a newer version of Acidburn (format {0})")]
     NewerDatabase(i64),
     #[error("problem with the saved data: {0}")]

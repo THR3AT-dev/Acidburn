@@ -161,7 +161,7 @@ mod tests {
 
     fn probed(name: &str, disc: Option<u32>, track: Option<u32>) -> (String, Probe, ()) {
         let probe = Probe {
-            duration_ms: 1,
+            duration: crate::Length::from_ms(1),
             disc,
             track,
         };

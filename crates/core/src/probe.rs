@@ -5,17 +5,18 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::ffmpeg::{self, Tools};
+use crate::time::Length;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
-    pub duration_ms: u64,
+    pub duration: Length,
     pub disc: Option<u32>,
     pub track: Option<u32>,
 }
 
-/// Reads tags and the length. Pass `known_duration_ms` to skip measuring.
-pub fn probe(tools: &Tools, path: &Path, known_duration_ms: Option<u64>) -> Result<Probe> {
+/// Reads tags and the length. Pass `known_duration` to skip measuring.
+pub fn probe(tools: &Tools, path: &Path, known_duration: Option<Length>) -> Result<Probe> {
     let unreadable = |reason: String| Error::Unreadable {
         path: path.to_owned(),
         reason,
@@ -38,20 +39,20 @@ pub fn probe(tools: &Tools, path: &Path, known_duration_ms: Option<u64>) -> Resu
         return Err(unreadable("it contains no audio".into()));
     }
 
-    let duration_ms = match known_duration_ms {
-        Some(ms) => ms,
+    let duration = match known_duration {
+        Some(duration) => duration,
         None if header_is_unreliable(path) => scan(tools, path)?,
         None => json["format"]["duration"]
             .as_str()
             .and_then(|s| s.parse::<f64>().ok())
-            .map(|seconds| (seconds * 1000.0).round() as u64)
+            .map(|seconds| Length::from_ms((seconds * 1000.0).round() as u64))
             .map_or_else(|| scan(tools, path), Ok)?,
     };
-    if duration_ms == 0 {
+    if duration == Length::ZERO {
         return Err(unreadable("it is empty".into()));
     }
     Ok(Probe {
-        duration_ms,
+        duration,
         disc: tag_number(&json, &["disc", "discnumber"]),
         track: tag_number(&json, &["track", "tracknumber"]),
     })
@@ -64,7 +65,7 @@ fn header_is_unreliable(path: &Path) -> bool {
 }
 
 /// Measures a file by adding up every packet, without decoding them.
-pub fn scan(tools: &Tools, path: &Path) -> Result<u64> {
+pub fn scan(tools: &Tools, path: &Path) -> Result<Length> {
     let mut command = tools.ffmpeg();
     command
         .args(["-progress", "pipe:1", "-i"])

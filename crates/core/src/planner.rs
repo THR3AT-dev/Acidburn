@@ -1,63 +1,68 @@
 //! Works out which parts of which files make up a chunk.
 
+use crate::time::{Length, Position};
+
 /// A stretch of one source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
     pub file: usize,
-    pub start_ms: u64,
+    /// How far into the file it starts.
+    pub offset: Length,
     /// `None` means "to the end of the file".
-    pub length_ms: Option<u64>,
+    pub length: Option<Length>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    pub start_ms: u64,
-    pub end_ms: u64,
+    pub start: Position,
+    pub end: Position,
     pub segments: Vec<Segment>,
 }
 
 /// With less than this left, the book counts as finished.
-pub const FINISHED_MARGIN_MS: u64 = 1_000;
+const FINISHED_MARGIN: Length = Length::from_secs(1);
 
 /// Slivers this short at a file's edge may contain no complete audio frame,
 /// which would make ffmpeg fail.
-const MIN_SEGMENT_MS: u64 = 50;
+const MIN_SEGMENT: Length = Length::from_ms(50);
 
-pub fn is_finished(position_ms: u64, total_ms: u64) -> bool {
-    position_ms + FINISHED_MARGIN_MS > total_ms
+pub fn is_finished(position: Position, total: Length) -> bool {
+    position + FINISHED_MARGIN > Position::START + total
 }
 
-/// Plans a chunk starting at `position_ms`, stopping at the end of the book.
+/// Plans a chunk starting at `start`, stopping at the end of the book.
 /// Returns `None` if the book is finished.
-pub fn plan(durations_ms: &[u64], position_ms: u64, length_ms: u64) -> Option<Plan> {
-    let total: u64 = durations_ms.iter().sum();
-    if is_finished(position_ms, total) {
+pub fn plan(files: &[Length], start: Position, length: Length) -> Option<Plan> {
+    let total: Length = files.iter().copied().sum();
+    if is_finished(start, total) {
         return None;
     }
-    let mut end_ms = position_ms.saturating_add(length_ms).min(total);
-    if is_finished(end_ms, total) {
-        end_ms = total;
+    let end_of_book = Position::START + total;
+    let mut end = (start + length).min(end_of_book);
+    if is_finished(end, total) {
+        end = end_of_book;
     }
 
     let mut segments = Vec::new();
-    let mut file_start = 0;
-    for (file, &duration) in durations_ms.iter().enumerate() {
+    let mut file_start = Position::START;
+    for (file, &duration) in files.iter().enumerate() {
         let file_end = file_start + duration;
-        let from = position_ms.max(file_start);
-        let to = end_ms.min(file_end);
-        if to > from && (to - from >= MIN_SEGMENT_MS || end_ms - position_ms < MIN_SEGMENT_MS) {
+        let from = start.max(file_start);
+        let to = end.min(file_end);
+        let is_sliver = to.since(from) < MIN_SEGMENT && end.since(start) >= MIN_SEGMENT;
+        if to > from && !is_sliver {
             segments.push(Segment {
                 file,
-                start_ms: from - file_start,
+                offset: from.since(file_start),
                 // Reading to the real end avoids clipping if the measurement is slightly off.
-                length_ms: (to < file_end).then_some(to - from),
+                length: (to < file_end).then_some(to.since(from)),
             });
         }
         file_start = file_end;
     }
     Some(Plan {
-        start_ms: position_ms,
-        end_ms,
+        start,
+        end,
         segments,
     })
 }
@@ -68,24 +73,31 @@ mod tests {
 
     const HOUR: u64 = 3_600_000;
 
-    fn segment(file: usize, start_ms: u64, length_ms: Option<u64>) -> Segment {
+    fn segment(file: usize, offset_ms: u64, length_ms: Option<u64>) -> Segment {
         Segment {
             file,
-            start_ms,
-            length_ms,
+            offset: Length::from_ms(offset_ms),
+            length: length_ms.map(Length::from_ms),
         }
+    }
+
+    /// Plans with plain milliseconds, to keep the tests short.
+    fn plan_ms(files: &[u64], start: u64, length: u64) -> Option<Plan> {
+        let files: Vec<Length> = files.iter().copied().map(Length::from_ms).collect();
+        plan(&files, Position::from_ms(start), Length::from_ms(length))
     }
 
     #[test]
     fn one_hour_run_ten_hours_in() {
-        let plan = plan(&[20 * HOUR], 10 * HOUR, HOUR).unwrap();
-        assert_eq!((plan.start_ms, plan.end_ms), (10 * HOUR, 11 * HOUR));
+        let plan = plan_ms(&[20 * HOUR], 10 * HOUR, HOUR).unwrap();
+        assert_eq!(plan.start.as_ms(), 10 * HOUR);
+        assert_eq!(plan.end.as_ms(), 11 * HOUR);
         assert_eq!(plan.segments, [segment(0, 10 * HOUR, Some(HOUR))]);
     }
 
     #[test]
     fn spans_several_files() {
-        let plan = plan(&[10_000, 5_000, 10_000], 8_000, 10_000).unwrap();
+        let plan = plan_ms(&[10_000, 5_000, 10_000], 8_000, 10_000).unwrap();
         assert_eq!(
             plan.segments,
             [
@@ -98,24 +110,24 @@ mod tests {
 
     #[test]
     fn starts_and_ends_cleanly_on_file_boundaries() {
-        let plan = plan(&[10_000, 5_000, 10_000], 10_000, 5_000).unwrap();
+        let plan = plan_ms(&[10_000, 5_000, 10_000], 10_000, 5_000).unwrap();
         assert_eq!(plan.segments, [segment(1, 0, None)]);
     }
 
     #[test]
     fn stops_at_the_end_of_the_book() {
-        let near_end = plan(&[HOUR], HOUR - 600_000, HOUR).unwrap();
-        assert_eq!(near_end.end_ms, HOUR);
-        assert_eq!(plan(&[HOUR], HOUR, HOUR), None);
-        assert_eq!(plan(&[HOUR], 2 * HOUR, HOUR), None);
-        assert_eq!(plan(&[], 0, HOUR), None);
+        let near_end = plan_ms(&[HOUR], HOUR - 600_000, HOUR).unwrap();
+        assert_eq!(near_end.end.as_ms(), HOUR);
+        assert_eq!(plan_ms(&[HOUR], HOUR, HOUR), None);
+        assert_eq!(plan_ms(&[HOUR], 2 * HOUR, HOUR), None);
+        assert_eq!(plan_ms(&[], 0, HOUR), None);
         // Half a second would be left over, so it joins this chunk.
-        assert_eq!(plan(&[HOUR], 0, HOUR - 500).unwrap().end_ms, HOUR);
+        assert_eq!(plan_ms(&[HOUR], 0, HOUR - 500).unwrap().end.as_ms(), HOUR);
     }
 
     #[test]
     fn skips_slivers_at_file_edges() {
-        let plan = plan(&[10_000, 10_000], 9_980, 5_000).unwrap();
+        let plan = plan_ms(&[10_000, 10_000], 9_980, 5_000).unwrap();
         assert_eq!(plan.segments, [segment(1, 0, Some(4_980))]);
     }
 }

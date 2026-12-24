@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use acidburn_core::{App, Error, Exported};
+use acidburn_core::{App, Error, Exported, Length, Position};
 use tempfile::TempDir;
 
 const MINUTE: u64 = 60_000;
@@ -25,13 +25,14 @@ impl Setup {
     }
 
     fn next(&mut self, book: &str, ms: u64) -> Result<Exported, Error> {
-        self.app.export_next(book, ms, |_| (), |_| ())
+        self.app
+            .export_next(book, Length::from_ms(ms), |_| (), |_| ())
     }
 
     fn position(&mut self, title: &str) -> u64 {
         let listing = self.app.list(|_| ()).unwrap();
         let book = listing.books.iter().find(|b| b.title == title);
-        book.expect("book should be listed").position_ms
+        book.expect("book should be listed").position.as_ms()
     }
 }
 
@@ -94,11 +95,11 @@ fn chunk_across_three_files_has_the_right_audio_in_order() {
     let mut setup = Setup::new(&fixtures());
     setup
         .app
-        .set_position("art of war", 8 * MINUTE, |_| ())
+        .set_position("art of war", Position::from_ms(8 * MINUTE), |_| ())
         .unwrap();
     let exported = setup.next("art of war", 10 * MINUTE).unwrap();
-    assert_eq!(exported.chunk.start_ms, 8 * MINUTE);
-    assert_eq!(exported.chunk.end_ms, 18 * MINUTE);
+    assert_eq!(exported.chunk.start.as_ms(), 8 * MINUTE);
+    assert_eq!(exported.chunk.end.as_ms(), 18 * MINUTE);
     assert_eq!(setup.position("The Art of War"), 18 * MINUTE);
 
     let chunk = decode(&exported.chunk.output_path);
@@ -128,11 +129,14 @@ fn consecutive_chunks_join_without_losing_or_repeating_audio() {
         "velveteen_rabbit_librivox",
     ] {
         let mut setup = Setup::new(&fixtures());
-        setup.app.set_position(title, 5 * MINUTE, |_| ()).unwrap();
+        setup
+            .app
+            .set_position(title, Position::from_ms(5 * MINUTE), |_| ())
+            .unwrap();
         let one = setup.next(title, MINUTE).unwrap();
         let two = setup.next(title, MINUTE).unwrap();
         assert_eq!((one.chunk.number, two.chunk.number), (1, 2));
-        assert_eq!(one.chunk.end_ms, two.chunk.start_ms);
+        assert_eq!(one.chunk.end.as_ms(), two.chunk.start.as_ms());
 
         let mut joined = decode(&one.chunk.output_path);
         joined.truncate(60 * RATE);
@@ -152,14 +156,17 @@ fn consecutive_chunks_join_without_losing_or_repeating_audio() {
 #[test]
 fn stops_at_the_end_then_reports_the_book_finished() {
     let mut setup = Setup::new(&fixtures());
-    let status = setup.app.set_position("art of war", 0, |_| ()).unwrap();
-    let near_end = status.total_ms - MINUTE;
+    let status = setup
+        .app
+        .set_position("art of war", Position::from_ms(0), |_| ())
+        .unwrap();
+    let near_end = status.total.as_ms() - MINUTE;
     setup
         .app
-        .set_position("art of war", near_end, |_| ())
+        .set_position("art of war", Position::from_ms(near_end), |_| ())
         .unwrap();
     let exported = setup.next("art of war", 30 * MINUTE).unwrap();
-    assert_eq!(exported.chunk.end_ms, exported.total_ms);
+    assert_eq!(exported.chunk.end.as_ms(), exported.total.as_ms());
     assert!(matches!(
         setup.next("art of war", MINUTE),
         Err(Error::Finished(_))
@@ -173,10 +180,26 @@ fn undo_and_listened_correct_the_position() {
     assert!(matches!(setup.app.undo(book), Err(Error::NoSuchBook(_))));
     setup.next(book, 2 * MINUTE).unwrap();
     setup.next(book, 2 * MINUTE).unwrap();
-    assert_eq!(setup.app.listened(book, MINUTE).unwrap().1, 3 * MINUTE);
-    assert!(setup.app.listened(book, 3 * MINUTE).is_err());
+    assert_eq!(
+        setup
+            .app
+            .listened(book, Length::from_ms(MINUTE))
+            .unwrap()
+            .1
+            .as_ms(),
+        3 * MINUTE
+    );
+    assert!(
+        setup
+            .app
+            .listened(book, Length::from_ms(3 * MINUTE))
+            .is_err()
+    );
     let third = setup.next(book, MINUTE).unwrap();
-    assert_eq!((third.chunk.start_ms, third.chunk.number), (3 * MINUTE, 3));
+    assert_eq!(
+        (third.chunk.start.as_ms(), third.chunk.number),
+        (3 * MINUTE, 3)
+    );
     setup.app.undo(book).unwrap();
     assert_eq!(setup.position("The Art of War"), 3 * MINUTE);
     setup.app.undo(book).unwrap();
@@ -226,10 +249,10 @@ fn handles_missing_headers_mixed_formats_and_awkward_names() {
     let mut setup = Setup::new(library.path());
     let listing = setup.app.list(|_| ()).unwrap();
     assert!(listing.problems.is_empty(), "{:?}", listing.problems);
-    assert!(listing.books[0].total_ms.abs_diff(60_000) < 300);
+    assert!(listing.books[0].total.as_ms().abs_diff(60_000) < 300);
     assert!(listing.books[0].files[2].ends_with("10.m4a"));
     let exported = setup.next("odd", 55_000).unwrap();
-    assert_eq!(exported.chunk.end_ms, 55_000);
+    assert_eq!(exported.chunk.end.as_ms(), 55_000);
 }
 
 #[test]
@@ -254,12 +277,18 @@ fn stops_once_when_the_files_change() {
         setup.next("book", 3_000),
         Err(Error::FilesChanged { .. })
     ));
-    assert_eq!(setup.next("book", 3_000).unwrap().chunk.start_ms, 3_000);
+    assert_eq!(
+        setup.next("book", 3_000).unwrap().chunk.start.as_ms(),
+        3_000
+    );
 
     // A book that disappears keeps its place.
     std::fs::rename(&book, library.path().join(".gone")).unwrap();
     let listing = setup.app.list(|_| ()).unwrap();
-    assert_eq!(listing.missing, [("Book".to_owned(), 6_000)]);
+    assert_eq!(
+        listing.missing,
+        [("Book".to_owned(), Position::from_ms(6_000))]
+    );
 }
 
 /// Some M4B files have many tiny holes in them. They must not add up.

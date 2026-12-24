@@ -2,8 +2,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use acidburn_core::time::{clock, parse_position, parse_workout};
-use acidburn_core::{App, Result};
+use acidburn_core::{App, Length, Position, Result};
 use clap::{Parser, Subcommand};
 
 /// Cut audiobooks into workout-length MP3s and remember your place.
@@ -36,21 +35,21 @@ enum Command {
         /// Any part of the title
         book: String,
         /// For example 10h, 10h15m or 10:15:00
-        position: String,
+        position: Position,
     },
     /// Export the next chunk and move your place to its end
     Next {
         /// Any part of the title
         book: String,
         /// Workout length, for example 45m, 1h or 1h15m
-        length: String,
+        length: Length,
     },
     /// Correct your place when you only heard part of the last chunk
     Listened {
         /// Any part of the title
         book: String,
         /// How much of the chunk you heard, for example 40m
-        length: String,
+        length: Length,
     },
     /// Go back to before the last chunk
     Undo {
@@ -93,16 +92,16 @@ fn run(command: Command) -> Result<()> {
             for book in &listing.books {
                 println!("{}", book.title);
                 if book.is_finished() {
-                    println!("    finished ({})", clock(book.total_ms));
+                    println!("    finished ({})", book.total);
                 } else {
                     println!(
                         "    at {} of {}, {} left",
-                        clock(book.position_ms),
-                        clock(book.total_ms),
-                        clock(book.total_ms - book.position_ms)
+                        book.position,
+                        book.total,
+                        book.remaining()
                     );
                 }
-                if book.files_changed && book.position_ms > 0 {
+                if book.files_changed && book.position > Position::START {
                     println!("    WARNING: its files changed, so check that your place is right");
                 }
                 if files {
@@ -114,7 +113,7 @@ fn run(command: Command) -> Result<()> {
             for (title, position) in &listing.missing {
                 println!(
                     "{title}\n    not in the library; place kept at {}",
-                    clock(*position)
+                    position
                 );
             }
             for problem in &listing.problems {
@@ -122,17 +121,13 @@ fn run(command: Command) -> Result<()> {
             }
         }
         Command::Set { book, position } => {
-            let position = parse_position(&position)?;
             let status = app.set_position(&book, position, measuring)?;
             println!(
                 "{}: now at {} of {}",
-                status.title,
-                clock(status.position_ms),
-                clock(status.total_ms)
+                status.title, status.position, status.total
             );
         }
         Command::Next { book, length } => {
-            let length = parse_workout(&length)?;
             let show_progress = std::io::stderr().is_terminal();
             let result = app.export_next(&book, length, measuring, |done| {
                 if show_progress {
@@ -150,21 +145,21 @@ fn run(command: Command) -> Result<()> {
             println!(
                 "{}: {} to {} ({})",
                 exported.title,
-                clock(chunk.start_ms),
-                clock(chunk.end_ms),
-                clock(chunk.end_ms - chunk.start_ms)
+                chunk.start,
+                chunk.end,
+                chunk.length()
             );
-            if chunk.end_ms == exported.total_ms {
+            if exported.is_end_of_book() {
                 println!("That is the end of the book.");
             }
         }
         Command::Listened { book, length } => {
-            let (title, position) = app.listened(&book, parse_workout(&length)?)?;
-            println!("{title}: now at {}", clock(position));
+            let (title, position) = app.listened(&book, length)?;
+            println!("{title}: now at {position}");
         }
         Command::Undo { book } => {
             let (title, chunk) = app.undo(&book)?;
-            println!("{title}: back at {}", clock(chunk.previous_position_ms));
+            println!("{title}: back at {}", chunk.previous_position);
             println!("You can delete {}", chunk.output_path.display());
         }
     }
