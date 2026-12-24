@@ -29,7 +29,7 @@ acidburn config --library ~/audiobooks --output ~/workouts --length 1h
 
 In the library folder, each subfolder of audio files is one book, and so is each loose audio file.
 
-A book split into disc folders, such as `Dune/CD1` and `Dune/CD2`, is also one book. The folders must be named `CD`, `Disc`, `Disk` or `Part` plus a number and nothing else, and there must be at least two, with no other audio folders or files next to them.
+A book split into disc folders, such as `Dune/CD1` and `Dune/CD2`, is also one book. The folders must be named `CD`, `Disc`, `Disk` or `Part` plus a number and nothing else, and there must be at least two with different numbers, with no other audio folders or files next to them. `Part` folders cannot be mixed with the other kinds.
 
 ## Use
 
@@ -52,9 +52,9 @@ acidburn listened dracula 40m
 acidburn undo dracula
 ```
 
-If you give `next` only one thing and it reads as a length, such as `45m` or `90`, it is the length. The exception is a book with exactly that title: `acidburn next 1984` picks the book called "1984", and `1984m` is the length. Anything else is taken as the book.
+If you give `next` only one thing and it reads as a length, such as `45m` or `90`, it is the length. The exception is a book with exactly that title or path: `acidburn next 1984` picks the book called "1984", and `1984m` is the length. Anything else is taken as the book.
 
-Chunks end at a pause in the narration, up to 30 seconds earlier or later than you asked, so they don't stop mid-sentence.
+Chunks end at a pause in the narration, up to 30 seconds earlier or later than you asked, so they don't stop mid-sentence. If there is no pause nearby, they end on time.
 
 ## Options
 
@@ -78,7 +78,7 @@ A book's title is its album tag if all of its files have the same one, otherwise
 
 Any part of a title works, and so does any part of a book's path in the library, as long as it matches one book. An exact title always wins. `acidburn list --files` shows the order of a book's files.
 
-If you move or rename a book inside the library, your place moves with it, and it stays the current book. If the current book is gone, `next` stops instead of picking another.
+If you move or rename a book inside the library, your place moves with it, and it stays the current book unless your place is at the start. If the current book is gone, `next` stops instead of picking another.
 
 If a book's files change in another way, such as a file being added, your place may no longer be right. `list` then shows a warning, and `next` refuses to export that book until you confirm your place with `set`, using the same position or a corrected one. `undo` and `listened` do not confirm it, unless they take you back to the start.
 
@@ -96,4 +96,4 @@ Only files that Acidburn exported are deleted. Copies on your headphones are not
 
 Your audiobooks are never changed. Copy-protected Audible files are not supported.
 
-See [Plan.md](Plan.md) for the design, and [handover.md](handover.md) for the current state and next steps.
+See [handover.md](handover.md) for the design, the current state and next steps, and [Plan.md](Plan.md) for the original research.
