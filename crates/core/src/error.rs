@@ -16,14 +16,20 @@ pub enum Error {
     NoSuchBook(String),
     #[error("\"{query}\" matches more than one book: {}", titles.join("; "))]
     AmbiguousBook { query: String, titles: Vec<String> },
+    #[error("there is no current book yet")]
+    NoCurrentBook,
+    #[error("your current book, \"{0}\", is not in the library, so nothing was exported")]
+    CurrentBookMissing(String),
+    #[error("there is no default workout length")]
+    NoDefaultLength,
     #[error("\"{0}\" is finished. Use `acidburn set` to go back")]
     Finished(String),
     #[error("{position} is past the end of the book, which is {length} long")]
     PastEnd { position: Position, length: Length },
     #[error("nothing has been exported from \"{0}\" yet")]
     NoChunks(String),
-    #[error("the last chunk is only {0} long")]
-    LongerThanChunk(Length),
+    #[error("the last chunk of \"{title}\" is only {length} long")]
+    LongerThanChunk { title: String, length: Length },
     #[error(
         "the files of \"{title}\" have changed, so your saved place ({position}) may now point \
          somewhere else. Nothing was exported. If it is still right, confirm it with \

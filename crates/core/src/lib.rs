@@ -16,7 +16,7 @@ mod probe;
 mod state;
 mod time;
 
-pub use app::{App, BookStatus, Exported, Listing};
+pub use app::{App, BookStatus, Exported, Listing, MissingBook};
 pub use cleaner::{CleanOptions, Cleaned, CleanedFile};
 pub use error::{Error, Result};
 pub use options::{Ending, ExportOptions, Speed};

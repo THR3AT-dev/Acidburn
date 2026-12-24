@@ -1,12 +1,15 @@
+use std::error::Error as StdError;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use acidburn_core::{App, CleanOptions, Ending, ExportOptions, Length, Position, Result, Speed};
+use acidburn_core::{App, CleanOptions, Ending, Error, ExportOptions, Length, Position, Speed};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Cut audiobooks into workout-length MP3s and remember your place.
+///
+/// The book you used last is the current one. `acidburn next` exports its next chunk.
 #[derive(Parser)]
 #[command(name = "acidburn", version = acidburn_core::VERSION)]
 struct Cli {
@@ -16,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show or change your folders
+    /// Show or change your folders, usual workout length and other settings
     Config {
         /// Folder containing your audiobooks
         #[arg(long)]
@@ -24,6 +27,9 @@ enum Command {
         /// Folder where chunks are saved
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Workout length when `next` is given none, for example 1h, or "off"
+        #[arg(long)]
+        length: Option<Toggle>,
         #[command(flatten)]
         export: ExportArgs,
     },
@@ -33,7 +39,7 @@ enum Command {
         #[arg(long)]
         files: bool,
     },
-    /// Set your place in a book, or confirm it after the files changed
+    /// Set your place in a book, or confirm it after the files changed. Makes it the current book
     Set {
         /// Any part of the title or of its path in the library
         book: String,
@@ -41,25 +47,29 @@ enum Command {
         position: Position,
     },
     /// Export the next chunk and move your place to its end
+    ///
+    /// With one argument: a length such as 45m is the length, unless a book has exactly that
+    /// title. Anything else is the book.
     Next {
-        /// Any part of the title or of its path in the library
-        book: String,
-        /// Workout length, for example 45m, 1h or 1h15m
-        length: Length,
+        /// Any part of the title or of its path in the library [default: the current book]
+        book: Option<String>,
+        /// Workout length, for example 45m, 1h or 1h15m [default: set with `config --length`]
+        length: Option<Length>,
         #[command(flatten)]
         export: ExportArgs,
     },
     /// Correct your place when you only heard part of the last chunk
+    #[command(allow_missing_positional = true)]
     Listened {
-        /// Any part of the title or of its path in the library
-        book: String,
+        /// Any part of the title or of its path in the library [default: the current book]
+        book: Option<String>,
         /// How much of the chunk you heard, for example 40m
         length: Length,
     },
     /// Go back to before the last chunk
     Undo {
-        /// Any part of the title or of its path in the library
-        book: String,
+        /// Any part of the title or of its path in the library [default: the current book]
+        book: Option<String>,
     },
     /// Delete exported files, except those of each book's last chunk
     Clean {
@@ -126,9 +136,9 @@ enum EndAt {
 struct Toggle(Option<Length>);
 
 impl FromStr for Toggle {
-    type Err = acidburn_core::Error;
+    type Err = Error;
 
-    fn from_str(text: &str) -> Result<Self> {
+    fn from_str(text: &str) -> Result<Self, Error> {
         if text.eq_ignore_ascii_case("off") {
             return Ok(Self(None));
         }
@@ -146,19 +156,23 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<ExitCode> {
+fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
     let mut app = App::open(std::env::var_os("ACIDBURN_DATA_DIR").map(PathBuf::from))?;
     let measuring = |title: &str| eprintln!("Measuring \"{title}\"...");
     match command {
         Command::Config {
             library,
             output,
+            length,
             export,
         } => {
             let mut settings = app.settings()?;
-            if library.is_some() || output.is_some() || !export.is_empty() {
+            if library.is_some() || output.is_some() || length.is_some() || !export.is_empty() {
                 settings.library_dir = library.or(settings.library_dir);
                 settings.output_dir = output.or(settings.output_dir);
+                if let Some(Toggle(length)) = length {
+                    settings.workout_length = length;
+                }
                 export.apply(&mut settings.export);
                 settings = app.save_settings(settings)?;
             }
@@ -167,6 +181,11 @@ fn run(command: Command) -> Result<ExitCode> {
             };
             println!("Library: {}", show(settings.library_dir));
             println!("Output:  {}", show(settings.output_dir));
+            let length = settings.workout_length;
+            println!(
+                "Length:  {}",
+                length.map_or("not set".into(), |l| l.to_string())
+            );
             let toggle = |length: Option<Length>| length.map_or("off".into(), |l| l.to_string());
             let ending = match settings.export.ending {
                 Ending::Pause => "at a pause within 30 seconds",
@@ -183,7 +202,7 @@ fn run(command: Command) -> Result<ExitCode> {
                 println!("No books found.");
             }
             for book in &listing.books {
-                println!("{}", book.title);
+                println!("{}{}", book.title, current_mark(book.is_current));
                 if book.is_finished() {
                     println!("    finished ({})", book.total);
                 } else {
@@ -209,11 +228,9 @@ fn run(command: Command) -> Result<ExitCode> {
                     }
                 }
             }
-            for (title, position) in &listing.missing {
-                println!(
-                    "{title}\n    not in the library; place kept at {}",
-                    position
-                );
+            for book in &listing.missing {
+                println!("{}{}", book.title, current_mark(book.is_current));
+                println!("    not in the library; place kept at {}", book.position);
             }
             for problem in &listing.problems {
                 eprintln!("Skipped {problem}");
@@ -231,10 +248,14 @@ fn run(command: Command) -> Result<ExitCode> {
             length,
             export,
         } => {
+            let (book, length) = match (book, length) {
+                (Some(text), None) => book_or_length(&mut app, text)?,
+                both => both,
+            };
             let mut options = app.settings()?.export;
             export.apply(&mut options);
             let show_progress = std::io::stderr().is_terminal();
-            let result = app.export_next(&book, length, &options, measuring, |done| {
+            let result = app.export_next(book.as_deref(), length, &options, measuring, |done| {
                 if show_progress {
                     eprint!("\rExporting... {:3.0}%", done * 100.0);
                     let _ = std::io::stderr().flush();
@@ -244,7 +265,17 @@ fn run(command: Command) -> Result<ExitCode> {
                 // Clear the progress line.
                 eprint!("\r\x1b[K");
             }
-            let exported = result?;
+            let exported = result.map_err(|e| match e {
+                Error::NoDefaultLength => {
+                    let typed = if book.is_some() { "<book> " } else { "" };
+                    format!(
+                        "{e}. Type one, as in `acidburn next {typed}45m`, or save one with \
+                         `acidburn config --length 45m`"
+                    )
+                    .into()
+                }
+                e => name_a_book(e, "next <book> <length>"),
+            })?;
             let chunk = &exported.chunk;
             for file in &chunk.files {
                 println!("Created {}", file.display());
@@ -261,11 +292,15 @@ fn run(command: Command) -> Result<ExitCode> {
             }
         }
         Command::Listened { book, length } => {
-            let (title, position) = app.listened(&book, length)?;
+            let (title, position) = app
+                .listened(book.as_deref(), length)
+                .map_err(|e| name_a_book(e, "listened <book> <length>"))?;
             println!("{title}: now at {position}");
         }
         Command::Undo { book } => {
-            let (title, chunk) = app.undo(&book)?;
+            let (title, chunk) = app
+                .undo(book.as_deref())
+                .map_err(|e| name_a_book(e, "undo <book>"))?;
             println!("{title}: back at {}", chunk.previous_position);
             println!("Run `acidburn clean` to delete files you no longer need.");
         }
@@ -302,6 +337,46 @@ fn run(command: Command) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Reads the only argument of `next`. Text that reads as a length is one, unless it is the
+/// whole title of a book: "3" must not pick a book that merely has a 3 in its name.
+fn book_or_length(
+    app: &mut App,
+    text: String,
+) -> Result<(Option<String>, Option<Length>), Box<dyn StdError>> {
+    let length = text.parse::<Length>().ok();
+    let matched = match length {
+        Some(_) => app.match_book_exactly(&text),
+        None => app.match_book(&text),
+    };
+    match (matched, length) {
+        (Ok(_), _) => Ok((Some(text), None)),
+        (Err(Error::NoSuchBook(_)), Some(length)) => Ok((None, Some(length))),
+        (Err(Error::NoSuchBook(_)), None) => Err(format!(
+            "\"{text}\" is not one of your books, and not a length I understand. Run \
+             `acidburn list` to see your books, or try a length like 45m, 1h or 1h15m"
+        )
+        .into()),
+        (Err(e), _) => Err(e.into()),
+    }
+}
+
+/// Says what to type if there is no current book, or it cannot be used.
+fn name_a_book(error: Error, usage: &str) -> Box<dyn StdError> {
+    match error {
+        Error::NoCurrentBook => {
+            format!("{error}. Say which book you mean: `acidburn {usage}`").into()
+        }
+        Error::CurrentBookMissing(_) => {
+            format!("{error}. Put it back, or name another book: `acidburn {usage}`").into()
+        }
+        error => error.into(),
+    }
+}
+
+fn current_mark(is_current: bool) -> &'static str {
+    if is_current { "  [current]" } else { "" }
 }
 
 fn size(bytes: u64) -> String {

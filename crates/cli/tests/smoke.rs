@@ -96,3 +96,104 @@ fn remembers_the_place_between_runs() {
             .success()
     );
 }
+
+fn stderr(output: &Output) -> String {
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+fn make_tone(library: &Path, name: &str) {
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", "sine=d=300"])
+        .arg(library.join(name))
+        .status()
+        .expect("these tests need ffmpeg");
+    assert!(status.success());
+}
+
+#[test]
+fn the_book_and_the_length_can_be_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let library = dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    for name in ["Dune.mp3", "Dracula.mp3", "1984.mp3"] {
+        make_tone(&library, name);
+    }
+    let run = |args: &[&str]| stdout(&acidburn(&data, args));
+    let fail = |args: &[&str]| stderr(&acidburn(&data, args));
+    let out = dir.path().join("out");
+    let (library, out) = (library.to_str().unwrap(), out.to_str().unwrap());
+    let text = run(&[
+        "config",
+        "--library",
+        library,
+        "--output",
+        out,
+        "--end",
+        "exact",
+    ]);
+    assert!(text.contains("Length:  not set"));
+
+    // Nothing to go by yet.
+    let usage = "there is no current book yet. Say which book you mean: `acidburn";
+    for args in [&["next"][..], &["next", "1m"]] {
+        assert!(fail(args).contains(&format!("{usage} next <book> <length>`")));
+    }
+    assert!(fail(&["listened", "1m"]).contains(&format!("{usage} listened <book> <length>`")));
+    assert!(fail(&["undo"]).contains(&format!("{usage} undo <book>`")));
+    let text = fail(&["next", "dune"]);
+    assert!(text.contains("`acidburn next <book> 45m`"), "{text}");
+    assert!(text.contains("`acidburn config --length 45m`"), "{text}");
+
+    assert!(run(&["next", "dune", "1m"]).contains("Dune: 0:00:00 to 0:01:00"));
+    let text = fail(&["next"]);
+    assert!(
+        text.contains("there is no default workout length"),
+        "{text}"
+    );
+    assert!(text.contains("`acidburn next 45m`"), "{text}");
+    assert!(text.contains("`acidburn config --length 45m`"), "{text}");
+    assert!(run(&["next", "30s"]).contains("Dune: 0:01:00 to 0:01:30"));
+
+    assert!(run(&["config", "--length", "20s"]).contains("Length:  0:00:20"));
+    assert!(run(&["config"]).contains("Length:  0:00:20"));
+    assert!(run(&["next"]).contains("Dune: 0:01:30 to 0:01:50"));
+    assert!(run(&["listened", "5s"]).contains("Dune: now at 0:01:35"));
+    assert!(run(&["undo"]).contains("Dune: back at 0:01:30"));
+    assert!(run(&["next", "dracula"]).contains("Dracula: 0:00:00 to 0:00:20"));
+    let text = run(&["list"]);
+    assert!(text.contains("Dracula  [current]\n"), "{text}");
+    assert_eq!(text.matches("[current]").count(), 1);
+
+    // `set` needs the book, and makes it current.
+    assert!(!acidburn(&data, &["set", "1m"]).status.success());
+    run(&["set", "dune", "2m"]);
+    assert!(run(&["next"]).contains("Dune: 0:02:00 to 0:02:20"));
+
+    // Part of a title or path is not enough for something that reads as a length:
+    // "3" is in every ".mp3", and "198" is in "1984".
+    run(&["set", "dune", "0"]);
+    assert!(run(&["next", "3"]).contains("Dune: 0:00:00 to 0:03:00"));
+    assert!(run(&["next", "198"]).contains("Dune: 0:03:00 to 0:05:00"));
+
+    // A whole title wins over a length, which can be written with a unit.
+    assert!(run(&["next", "1984"]).contains("1984: 0:00:00 to 0:00:20"));
+    assert!(run(&["next", "1984m"]).contains("1984: 0:00:20 to 0:05:00"));
+
+    // Two books match, so it is not read as anything else.
+    let text = fail(&["next", "d"]);
+    assert!(text.contains("more than one book: Dracula; Dune"), "{text}");
+    let text = fail(&["next", "emma"]);
+    assert!(text.contains("\"emma\" is not one of your books"), "{text}");
+    assert!(text.contains("acidburn list"), "{text}");
+
+    assert!(run(&["config", "--length", "off"]).contains("Length:  not set"));
+    assert!(fail(&["next"]).contains("no default workout length"));
+
+    std::fs::remove_file(Path::new(library).join("1984.mp3")).unwrap();
+    let text = fail(&["next", "1m"]);
+    assert!(text.contains("your current book, \"1984\", is not in the library"));
+    assert!(text.contains("`acidburn next <book> <length>`"));
+    assert!(run(&["list"]).contains("1984  [current]\n    not in the library"));
+}

@@ -15,6 +15,9 @@ use crate::state::{Album, Book, BookFile, Chunk, Settings, Store};
 use crate::time::{Length, Position};
 use crate::{Error, Result, pause, planner};
 
+/// Books are found by any part of their title or path. Where the book is optional, `None`
+/// means the current one: the last book successfully used by [`App::export_next`],
+/// [`App::set_position`], [`App::listened`] or [`App::undo`].
 pub struct App {
     store: Store,
     tools: Tools,
@@ -35,6 +38,8 @@ pub struct BookStatus {
     pub files_changed: bool,
     /// The book was found in a new place, and its position moved with it.
     pub moved: bool,
+    /// It is the book that [`App`] uses when none is given.
+    pub is_current: bool,
 }
 
 impl BookStatus {
@@ -50,10 +55,17 @@ impl BookStatus {
 #[derive(Debug, Default)]
 pub struct Listing {
     pub books: Vec<BookStatus>,
-    /// Books with a saved place whose files are not in the library: title and position.
-    pub missing: Vec<(String, Position)>,
+    pub missing: Vec<MissingBook>,
     /// Things that could not be used, with the reason.
     pub problems: Vec<String>,
+}
+
+/// A book with a saved place whose files are not in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingBook {
+    pub title: String,
+    pub position: Position,
+    pub is_current: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +167,8 @@ impl App {
         }
         // Following a moved book can free up a title.
         let titles = self.titles(&scan.books)?;
+        // Looked up now, because following a moved book can also change its ID.
+        let current = self.store.current_book()?.map(|book| book.id);
         listing.books = books
             .into_iter()
             .map(|synced| BookStatus {
@@ -165,6 +179,7 @@ impl App {
                 files: synced.files.into_iter().map(|file| file.path).collect(),
                 files_changed: synced.book.files_changed,
                 moved: synced.moved,
+                is_current: current == Some(synced.book.id),
             })
             .collect();
         listing
@@ -173,12 +188,32 @@ impl App {
         listing.missing = self
             .missing(&scan.books)?
             .into_iter()
-            .map(|book| {
-                let title = titles.get(&book.path).cloned();
-                (title.unwrap_or(book.title), book.position)
+            .map(|book| MissingBook {
+                is_current: current == Some(book.id),
+                position: book.position,
+                title: titles.get(&book.path).cloned().unwrap_or(book.title),
             })
             .collect();
         Ok(listing)
+    }
+
+    /// The title of the book in the library that `query` matches, by the same rules as
+    /// everywhere else. Does not measure the book or make it current.
+    pub fn match_book(&mut self, query: &str) -> Result<String> {
+        self.match_book_by(query, Matching::Any)
+    }
+
+    /// Like [`Self::match_book`], but `query` must be a book's whole title or path. For text
+    /// that could mean something else, such as a number that is also in some title.
+    pub fn match_book_exactly(&mut self, query: &str) -> Result<String> {
+        self.match_book_by(query, Matching::Whole)
+    }
+
+    fn match_book_by(&mut self, query: &str, matching: Matching) -> Result<String> {
+        let (_, scan) = self.scan_with_tags()?;
+        let mut titles = self.titles(&scan.books)?;
+        let found = pick_found(query, &scan.books, &titles, matching)?;
+        Ok(titles.remove(&found.path).unwrap_or_default())
     }
 
     /// Sets the place in a book. This also confirms it, if the book's files had changed.
@@ -188,7 +223,7 @@ impl App {
         position: Position,
         measuring: impl FnMut(&str),
     ) -> Result<BookStatus> {
-        let (_, title, synced) = self.find(query, measuring)?;
+        let (_, title, synced) = self.find(Some(query), measuring)?;
         let total = synced.total();
         if position > Position::START + total {
             return Err(Error::PastEnd {
@@ -205,26 +240,31 @@ impl App {
             files: synced.files.into_iter().map(|file| file.path).collect(),
             files_changed: false,
             moved: synced.moved,
+            is_current: true,
         })
     }
 
     /// Exports enough of a book to fill `length` of listening, and moves its position to
-    /// the end of that.
+    /// the end of that. Without a `length`, it uses [`Settings::workout_length`].
     /// `progress` receives the fraction done, from 0 to 1.
     pub fn export_next(
         &mut self,
-        query: &str,
-        length: Length,
+        query: Option<&str>,
+        length: Option<Length>,
         options: &ExportOptions,
         measuring: impl FnMut(&str),
         mut progress: impl FnMut(f64),
     ) -> Result<Exported> {
         options.check()?;
-        let output_dir = self
-            .store
-            .settings()?
-            .output_dir
-            .ok_or(Error::NotConfigured("output"))?;
+        let settings = self.store.settings()?;
+        let output_dir = settings.output_dir.ok_or(Error::NotConfigured("output"))?;
+        // Checked before `find`, which can take long.
+        if query.is_none() {
+            self.current_book()?;
+        }
+        let length = length
+            .or(settings.workout_length)
+            .ok_or(Error::NoDefaultLength)?;
         let (root, title, synced) = self.find(query, measuring)?;
         let position = synced.book.position;
         if synced.book.files_changed {
@@ -290,7 +330,7 @@ impl App {
     /// Records that only the first `heard` of the last chunk was heard, in listening time.
     /// Returns the title and the new position. If the book needed checking, it still does,
     /// because the chunk was made from the old files.
-    pub fn listened(&mut self, query: &str, heard: Length) -> Result<(String, Position)> {
+    pub fn listened(&mut self, query: Option<&str>, heard: Length) -> Result<(String, Position)> {
         let (title, book) = self.find_saved(query)?;
         let chunk = self
             .store
@@ -298,7 +338,7 @@ impl App {
             .ok_or_else(|| Error::NoChunks(title.clone()))?;
         let length = chunk.listening_time();
         if heard > length {
-            return Err(Error::LongerThanChunk(length));
+            return Err(Error::LongerThanChunk { title, length });
         }
         let position = (chunk.start + chunk.speed.book_time(heard)).min(chunk.end);
         self.store.correct_position(book.id, position)?;
@@ -307,7 +347,7 @@ impl App {
 
     /// Goes back to before the last chunk. Its files are left for [`App::clean`]. If the
     /// book needed checking, it still does, unless this is the start.
-    pub fn undo(&mut self, query: &str) -> Result<(String, Chunk)> {
+    pub fn undo(&mut self, query: Option<&str>) -> Result<(String, Chunk)> {
         let (title, book) = self.find_saved(query)?;
         match self.store.undo(book.id)? {
             Some(chunk) => Ok((title, chunk)),
@@ -317,7 +357,7 @@ impl App {
 
     /// Deletes exported files that are no longer needed, of one book or of all of them: those
     /// of every chunk except each book's last one, which may still be in use. The history and
-    /// the places in the books stay as they are.
+    /// the places in the books stay as they are. Here, no `query` means every book.
     ///
     /// Files that cannot be deleted do not stop the others. See [`Cleaned::failed`].
     pub fn clean(&mut self, query: Option<&str>, options: CleanOptions) -> Result<Cleaned> {
@@ -411,26 +451,72 @@ impl App {
         Ok(titles_by_path(&books))
     }
 
-    /// Finds a book in the library and brings it up to date.
+    fn current_book(&self) -> Result<Book> {
+        self.store.current_book()?.ok_or(Error::NoCurrentBook)
+    }
+
+    /// Finds a book in the library, or the current one, and brings it up to date.
     /// Returns the library folder, the book's unique title, and the book.
     fn find(
         &mut self,
-        query: &str,
+        query: Option<&str>,
         mut measuring: impl FnMut(&str),
     ) -> Result<(PathBuf, String, Synced)> {
         let (root, scan) = self.scan_with_tags()?;
         let gone = self.moved_away(&scan.books)?;
         let titles = self.titles(&scan.books)?;
-        let found = pick(query, scan.books.iter().collect(), |book| Names {
-            unique: &titles[&book.path],
-            title: &book.title,
-            path: &book.path,
-        })?;
+        let found = match query {
+            Some(query) => pick_found(query, &scan.books, &titles, Matching::Any)?,
+            None => self.locate_current(&root, &scan.books, &gone, &titles, &mut measuring)?,
+        };
         let title = &titles[&found.path];
         let synced = self.sync(&root, found, &gone, || measuring(title))?;
         // Following a moved book can free up a title.
         let title = self.titles(&scan.books)?.remove(&found.path);
         Ok((root, title.unwrap_or_default(), synced))
+    }
+
+    /// Finds the current book in the library. If it was moved, this follows it.
+    fn locate_current<'a>(
+        &mut self,
+        root: &Path,
+        found: &'a [FoundBook],
+        gone: &[Book],
+        titles: &HashMap<String, String>,
+        measuring: &mut impl FnMut(&str),
+    ) -> Result<&'a FoundBook> {
+        let current = self.current_book()?;
+        if let Some(book) = found.iter().find(|book| book.path == current.path) {
+            return Ok(book);
+        }
+        if gone.iter().any(|book| book.id == current.id) {
+            let mut wanted: Vec<u64> = self
+                .store
+                .files(current.id)?
+                .iter()
+                .map(|file| file.size_bytes)
+                .collect();
+            wanted.sort_unstable();
+            for book in found {
+                // Only measure books that can be the same one.
+                let sizes: Result<Vec<u64>> = book
+                    .files
+                    .iter()
+                    .map(|file| Ok(size_and_date(&root.join(&file.path))?.0))
+                    .collect();
+                let Ok(mut sizes) = sizes else { continue };
+                sizes.sort_unstable();
+                if sizes != wanted {
+                    continue;
+                }
+                let synced = self.sync(root, book, gone, || measuring(&titles[&book.path]))?;
+                if synced.book.id == current.id {
+                    return Ok(book);
+                }
+            }
+        }
+        let title = titles.get(&current.path).cloned();
+        Err(Error::CurrentBookMissing(title.unwrap_or(current.title)))
     }
 
     /// Books that were started, but whose files are no longer where they were.
@@ -460,9 +546,9 @@ impl App {
         Ok(gone)
     }
 
-    /// Finds a book that was used before, with its unique title. It may be missing, and so
+    /// Finds a book that was used before, or the current one, with its unique title. It may be missing, and so
     /// may the whole library.
-    fn find_saved(&self, query: &str) -> Result<(String, Book)> {
+    fn find_saved(&self, query: Option<&str>) -> Result<(String, Book)> {
         let mut saved = self.store.books()?;
         let titles = match self.scan() {
             Ok((_, mut scan)) => {
@@ -478,6 +564,12 @@ impl App {
                 titles_by_path(&books)
             }
         };
+        let Some(query) = query else {
+            let book = self.current_book()?;
+            // A book that is gone and back at the start has no unique title.
+            let title = titles.get(&book.path).unwrap_or(&book.title).clone();
+            return Ok((title, book));
+        };
         saved.retain(|book| titles.contains_key(&book.path));
         let book = pick(query, saved.iter().collect(), |book| Names {
             unique: &titles[&book.path],
@@ -490,7 +582,7 @@ impl App {
     /// Like [`Self::find_saved`], but if nothing matches, also looks at books that are gone
     /// and back at the start. They are not shown anywhere, but may have undone chunks.
     fn find_with_history(&self, query: &str) -> Result<(String, Book)> {
-        match self.find_saved(query) {
+        match self.find_saved(Some(query)) {
             Err(Error::NoSuchBook(_)) => {}
             result => return result,
         }
@@ -658,9 +750,40 @@ struct Names<'a> {
     path: &'a str,
 }
 
+/// Picks a book in the library. `titles` are the unique ones, by path.
+fn pick_found<'a>(
+    query: &str,
+    books: &'a [FoundBook],
+    titles: &HashMap<String, String>,
+    matching: Matching,
+) -> Result<&'a FoundBook> {
+    let names = |book: &&'a FoundBook| Names {
+        unique: &titles[&book.path],
+        title: &book.title,
+        path: &book.path,
+    };
+    pick_by(query, books.iter().collect(), names, matching)
+}
+
 /// Picks the item whose unique title equals the query, or else the only one whose plain
 /// title or path equals it, or else the only one whose title or path contains it.
 fn pick<'a, T>(query: &str, items: Vec<T>, names: impl Fn(&T) -> Names<'a>) -> Result<T> {
+    pick_by(query, items, names, Matching::Any)
+}
+
+/// How much of a title or path a query has to be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Matching {
+    Any,
+    Whole,
+}
+
+fn pick_by<'a, T>(
+    query: &str,
+    items: Vec<T>,
+    names: impl Fn(&T) -> Names<'a>,
+    matching: Matching,
+) -> Result<T> {
     let wanted = query.trim().to_lowercase();
     let wanted_path = library::with_slashes(&wanted);
     let mut matches: [Vec<(String, T)>; 3] = Default::default();
@@ -674,7 +797,9 @@ fn pick<'a, T>(query: &str, items: Vec<T>, names: impl Fn(&T) -> Names<'a>) -> R
             0
         } else if names.title.trim().to_lowercase() == wanted || path == wanted_path {
             1
-        } else if unique.contains(&wanted) || path.contains(&wanted_path) {
+        } else if matching == Matching::Any
+            && (unique.contains(&wanted) || path.contains(&wanted_path))
+        {
             2
         } else {
             continue;
@@ -704,13 +829,16 @@ mod tests {
     use super::*;
 
     /// Picks from books given as unique title, plain title and path. Returns the path.
-    fn pick_path(query: &str, books: &[[&'static str; 3]]) -> Result<&'static str> {
-        let names = |book: &[&'static str; 3]| Names {
+    fn names_of(book: &[&'static str; 3]) -> Names<'static> {
+        Names {
             unique: book[0],
             title: book[1],
             path: book[2],
-        };
-        pick(query, books.to_vec(), names).map(|book| book[2])
+        }
+    }
+
+    fn pick_path(query: &str, books: &[[&'static str; 3]]) -> Result<&'static str> {
+        pick(query, books.to_vec(), names_of).map(|book| book[2])
     }
 
     #[test]
@@ -722,6 +850,20 @@ mod tests {
         assert!(matches!(pick("d"), Err(Error::AmbiguousBook { .. })));
         assert!(matches!(pick("emma"), Err(Error::NoSuchBook(_))));
         assert!(matches!(pick(""), Err(Error::NoSuchBook(_))));
+    }
+
+    #[test]
+    fn whole_matching_ignores_parts_of_titles_and_paths() {
+        let books = [
+            ["Odyssey 3", "Odyssey 3", "Shelf 30/Book"],
+            ["1984", "1984", "1984.mp3"],
+        ];
+        let whole = |query| pick_by(query, books.to_vec(), names_of, Matching::Whole);
+        assert_eq!(whole("1984").unwrap()[0], "1984");
+        assert_eq!(whole("shelf 30/book").unwrap()[0], "Odyssey 3");
+        for part in ["3", "30", "198", "mp3", "odyssey"] {
+            assert!(matches!(whole(part), Err(Error::NoSuchBook(_))), "{part}");
+        }
     }
 
     #[test]

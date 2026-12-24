@@ -93,6 +93,8 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 pub struct Settings {
     pub library_dir: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
+    /// How long a workout is if no length is given, in listening time.
+    pub workout_length: Option<Length>,
     /// Used for every chunk, unless a workout overrides them.
     pub export: ExportOptions,
 }
@@ -186,6 +188,7 @@ impl Store {
         Ok(Settings {
             library_dir: get("library_dir")?.map(PathBuf::from),
             output_dir: get("output_dir")?.map(PathBuf::from),
+            workout_length: length("workout_length_ms")?,
             export: ExportOptions {
                 part_length: length("part_length_ms")?,
                 ending: match get("ending")?.as_deref() {
@@ -217,6 +220,7 @@ impl Store {
         for (key, value) in [
             ("library_dir", text(&settings.library_dir)?),
             ("output_dir", text(&settings.output_dir)?),
+            ("workout_length_ms", length(settings.workout_length)),
             ("part_length_ms", length(export.part_length)),
             ("ending", Some(ending.to_owned())),
             ("rewind_ms", length(export.rewind)),
@@ -241,6 +245,16 @@ impl Store {
             .query_map([], read_book)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(books)
+    }
+
+    /// The book whose place was changed last by the user: by an export, a correction, an undo
+    /// or directly.
+    pub fn current_book(&self) -> Result<Option<Book>> {
+        let current = format!(
+            "{SELECT_BOOK} WHERE id = (SELECT CAST(value AS INTEGER) FROM settings
+                                       WHERE key = 'current_book')"
+        );
+        Ok(self.db.query_row(&current, [], read_book).optional()?)
     }
 
     /// Returns the book stored for `path`, adding it at the start if it is new.
@@ -278,6 +292,11 @@ impl Store {
         if removed != 1 || moved? != 1 {
             return Ok(false);
         }
+        // If the removed one was current, it still is, under its new ID.
+        tx.execute(
+            "UPDATE settings SET value = ?2 WHERE key = 'current_book' AND value = ?1",
+            [new.id.to_string(), old.id.to_string()],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -415,21 +434,28 @@ impl Store {
     }
 
     /// Saves a place that the user chose in the book as it is now, so it needs no checking.
+    /// The book becomes the current one.
     pub fn confirm_position(&mut self, book_id: i64, position: Position) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        tx.execute(
             &format!(
                 "UPDATE books SET position_ms = ?2, files_changed = 0, updated_at = {NOW}
                  WHERE id = ?1"
             ),
             params![book_id, position],
         )?;
+        make_current(&tx, book_id)?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Saves a place worked out from an earlier chunk. If the book needs checking, it still
-    /// does, unless this is the start.
+    /// does, unless this is the start. The book becomes the current one.
     pub fn correct_position(&mut self, book_id: i64, position: Position) -> Result<()> {
-        correct_position(&self.db, book_id, position)
+        let tx = self.db.transaction()?;
+        correct_position(&tx, book_id, position)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The most recent chunk that has not been undone.
@@ -437,7 +463,8 @@ impl Store {
         Ok(last_chunk(&self.db, book_id)?.map(|(_, chunk)| chunk))
     }
 
-    /// Logs a finished chunk and moves the book to its end, both or neither.
+    /// Logs a finished chunk, moves the book to its end and makes it the current one: all of
+    /// that or nothing.
     /// Fails if the position moved since the chunk was planned.
     pub fn record_chunk(&mut self, book_id: i64, chunk: &Chunk) -> Result<()> {
         let tx = self
@@ -475,11 +502,13 @@ impl Store {
                 params![chunk_id, index + 1, file.to_string_lossy()],
             )?;
         }
+        make_current(&tx, book_id)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Goes back to before the last chunk. The chunk stays in the log, marked as undone.
+    /// Goes back to before the last chunk. The chunk stays in the log, marked as undone. The
+    /// book becomes the current one.
     pub fn undo(&mut self, book_id: i64) -> Result<Option<Chunk>> {
         let tx = self
             .db
@@ -622,6 +651,15 @@ fn correct_position(db: &Connection, book_id: i64, position: Position) -> Result
              WHERE id = ?1"
         ),
         params![book_id, position],
+    )?;
+    make_current(db, book_id)
+}
+
+fn make_current(db: &Connection, book_id: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES ('current_book', ?1)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [book_id.to_string()],
     )?;
     Ok(())
 }
@@ -937,6 +975,60 @@ mod tests {
     }
 
     #[test]
+    fn the_book_whose_place_changed_last_is_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let mut store = Store::open(&path).unwrap();
+        let one = store.book("one", "One").unwrap().id;
+        let two = store.book("two", "Two").unwrap().id;
+        let current = |store: &Store| store.current_book().unwrap().map(|book| book.id);
+        assert_eq!(current(&store), None);
+        store.record_chunk(one, &chunk(1, 0, 1_000)).unwrap();
+        assert_eq!(current(&store), Some(one));
+        store.confirm_position(two, ms(5_000)).unwrap();
+        assert_eq!(current(&store), Some(two));
+        store.correct_position(one, ms(500)).unwrap();
+        assert_eq!(current(&store), Some(one));
+
+        // Nothing happens to a book that has nothing to undo, or whose export is rejected.
+        assert_eq!(store.undo(two).unwrap(), None);
+        assert!(store.record_chunk(two, &chunk(1, 0, 1_000)).is_err());
+        assert_eq!(current(&store), Some(one));
+
+        store.confirm_position(two, ms(5_000)).unwrap();
+        store.undo(one).unwrap().unwrap();
+        store.save_settings(&Settings::default()).unwrap();
+        drop(store);
+        assert_eq!(current(&Store::open(&path).unwrap()), Some(one));
+    }
+
+    #[test]
+    fn the_current_book_stays_current_when_it_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let old = store.book("old", "Old").unwrap();
+        store.confirm_position(old.id, ms(5_000)).unwrap();
+        let old = store.book("old", "Old").unwrap();
+        let new = store.book("new", "New").unwrap();
+        // Setting the start leaves the new one without a history, so it is replaced.
+        for current in [old.id, new.id] {
+            let old = store.book("old", "Old").unwrap();
+            let new = store.book("new", "New").unwrap();
+            if current == new.id {
+                store.confirm_position(new.id, ms(0)).unwrap();
+            }
+            assert!(store.move_book(&old, &new).unwrap());
+            let book = store.current_book().unwrap().unwrap();
+            assert_eq!((book.id, book.path.as_str()), (old.id, "new"));
+            // Back again, for the second round.
+            store
+                .db
+                .execute("UPDATE books SET path = 'old' WHERE id = ?1", [old.id])
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn titles_follow_the_library() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("a.db")).unwrap();
@@ -955,6 +1047,7 @@ mod tests {
         let mut settings = Settings {
             library_dir: Some("books".into()),
             output_dir: Some("out".into()),
+            workout_length: Some(Length::from_secs(3600)),
             export: ExportOptions {
                 part_length: Some(Length::from_secs(600)),
                 ending: Ending::Exact,
@@ -964,6 +1057,7 @@ mod tests {
         };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().unwrap(), settings);
+        settings.workout_length = None;
         settings.export = ExportOptions::default();
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().unwrap(), settings);

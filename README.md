@@ -22,8 +22,10 @@ Then, from this folder:
 
 ```sh
 cargo install --path crates/cli
-acidburn config --library ~/audiobooks --output ~/workouts
+acidburn config --library ~/audiobooks --output ~/workouts --length 1h
 ```
+
+`--length` is your usual workout length. It is optional, and `--length off` clears it. `acidburn config` alone shows your settings.
 
 In the library folder, each subfolder of audio files is one book, and so is each loose audio file.
 
@@ -32,14 +34,25 @@ A book split into disc folders, such as `Dune/CD1` and `Dune/CD2`, is also one b
 ## Use
 
 ```sh
+acidburn next dune             # start a book: export the first workout
+acidburn next                  # next workout: carries on from there
+acidburn next 45m              # a shorter one this time
+acidburn listened 40m          # only heard 40 minutes of the last chunk
+acidburn undo                  # go back to before the last chunk
 acidburn list                  # your books and your place in each
-acidburn set dune 10:00:00     # already 10 hours in
-acidburn next dune 1h          # export the next hour
-acidburn next dune 45m         # next workout: carries on from there
-acidburn listened dune 40m     # only heard 40 minutes of the last chunk
-acidburn undo dune             # go back to before the last chunk
 acidburn clean                 # delete exported files you no longer need
 ```
+
+The book you used last with `next`, `set`, `listened` or `undo` is the current one, which `list` marks. You only need to name a book to use another one:
+
+```sh
+acidburn set dracula 10:00:00  # already 10 hours in; `set` always needs the book
+acidburn next dracula 1h
+acidburn listened dracula 40m
+acidburn undo dracula
+```
+
+If you give `next` only one thing and it reads as a length, such as `45m` or `90`, it is the length. The exception is a book with exactly that title: `acidburn next 1984` picks the book called "1984", and `1984m` is the length. Anything else is taken as the book.
 
 Chunks end at a pause in the narration, up to 30 seconds earlier or later than you asked, so they don't stop mid-sentence.
 
@@ -55,17 +68,17 @@ Chunks end at a pause in the narration, up to 30 seconds earlier or later than y
 Use them with `next` for one workout, or with `config` for every workout:
 
 ```sh
-acidburn next dune 1h --speed 1.25
+acidburn next --speed 1.25
 acidburn config --split 10m --rewind 10s
 ```
 
-Workout, part and rewind lengths are listening time: a 1-hour workout at 1.25x is a 1-hour file that covers 1 hour 15 minutes of the book.
+Workout (also the usual one), part and rewind lengths are listening time: a 1-hour workout at 1.25x is a 1-hour file that covers 1 hour 15 minutes of the book.
 
 A book's title is its album tag if all of its files have the same one, otherwise its folder or file name. If two books would have the same title, `list` adds the folder they are in, such as `CD1 (Series A)`.
 
 Any part of a title works, and so does any part of a book's path in the library, as long as it matches one book. An exact title always wins. `acidburn list --files` shows the order of a book's files.
 
-If you move or rename a book inside the library, your place moves with it.
+If you move or rename a book inside the library, your place moves with it, and it stays the current book. If the current book is gone, `next` stops instead of picking another.
 
 If a book's files change in another way, such as a file being added, your place may no longer be right. `list` then shows a warning, and `next` refuses to export that book until you confirm your place with `set`, using the same position or a corrected one. `undo` and `listened` do not confirm it, unless they take you back to the start.
 

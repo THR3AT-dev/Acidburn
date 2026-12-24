@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use acidburn_core::{
-    App, CleanOptions, Cleaned, Ending, Error, ExportOptions, Exported, Length, Position, Settings,
-    Speed,
+    App, CleanOptions, Cleaned, Ending, Error, ExportOptions, Exported, Length, MissingBook,
+    Position, Settings, Speed,
 };
 use tempfile::TempDir;
 
@@ -33,7 +33,7 @@ impl Setup {
         app.save_settings(Settings {
             library_dir: Some(library.into()),
             output_dir: Some(dir.path().join("out")),
-            export: ExportOptions::default(),
+            ..Settings::default()
         })
         .unwrap();
         Self { dir, app }
@@ -49,8 +49,13 @@ impl Setup {
         ms: u64,
         options: &ExportOptions,
     ) -> Result<Exported, Error> {
-        self.app
-            .export_next(book, Length::from_ms(ms), options, |_| (), |_| ())
+        self.app.export_next(
+            Some(book),
+            Some(Length::from_ms(ms)),
+            options,
+            |_| (),
+            |_| (),
+        )
     }
 
     fn clean(&mut self, book: Option<&str>) -> Cleaned {
@@ -215,13 +220,16 @@ fn stops_at_the_end_then_reports_the_book_finished() {
 fn undo_and_listened_correct_the_position() {
     let mut setup = Setup::new(&fixtures());
     let book = "the art of war";
-    assert!(matches!(setup.app.undo(book), Err(Error::NoSuchBook(_))));
+    assert!(matches!(
+        setup.app.undo(Some(book)),
+        Err(Error::NoSuchBook(_))
+    ));
     setup.next(book, 2 * MINUTE).unwrap();
     setup.next(book, 2 * MINUTE).unwrap();
     assert_eq!(
         setup
             .app
-            .listened(book, Length::from_ms(MINUTE))
+            .listened(Some(book), Length::from_ms(MINUTE))
             .unwrap()
             .1
             .as_ms(),
@@ -230,7 +238,7 @@ fn undo_and_listened_correct_the_position() {
     assert!(
         setup
             .app
-            .listened(book, Length::from_ms(3 * MINUTE))
+            .listened(Some(book), Length::from_ms(3 * MINUTE))
             .is_err()
     );
     let third = setup.next(book, MINUTE).unwrap();
@@ -238,9 +246,9 @@ fn undo_and_listened_correct_the_position() {
         (third.chunk.start.as_ms(), third.chunk.number),
         (3 * MINUTE, 3)
     );
-    setup.app.undo(book).unwrap();
+    setup.app.undo(Some(book)).unwrap();
     assert_eq!(setup.position("The Art of War"), 3 * MINUTE);
-    setup.app.undo(book).unwrap();
+    setup.app.undo(Some(book)).unwrap();
     assert_eq!(setup.position("The Art of War"), 2 * MINUTE);
 }
 
@@ -347,7 +355,11 @@ fn stops_until_the_place_is_confirmed_when_the_files_change() {
     let listing = setup.app.list(|_| ()).unwrap();
     assert_eq!(
         listing.missing,
-        [("Book".to_owned(), Position::from_ms(16_000))]
+        [MissingBook {
+            title: "Book".to_owned(),
+            position: Position::from_ms(16_000),
+            is_current: true,
+        }]
     );
 }
 
@@ -363,12 +375,12 @@ fn undo_and_listened_do_not_confirm_the_place() {
     assert_needs_checking(&mut setup, "book", 6_000);
 
     let heard = Length::from_ms(1_000);
-    setup.app.listened("book", heard).unwrap();
+    setup.app.listened(Some("book"), heard).unwrap();
     assert_needs_checking(&mut setup, "book", 4_000);
-    setup.app.undo("book").unwrap();
+    setup.app.undo(Some("book")).unwrap();
     assert_needs_checking(&mut setup, "book", 3_000);
     // The start is the start in any files, so there is nothing left to check.
-    setup.app.undo("book").unwrap();
+    setup.app.undo(Some("book")).unwrap();
     assert!(!setup.app.list(|_| ()).unwrap().books[0].files_changed);
     assert_eq!(setup.next("book", 3_000).unwrap().chunk.end.as_ms(), 3_000);
     assert_eq!(setup.next("book", 3_000).unwrap().chunk.end.as_ms(), 6_000);
@@ -460,8 +472,8 @@ fn a_split_workout_plays_like_one_file() {
     let exported = setup
         .app
         .export_next(
-            "art of war",
-            Length::from_ms(3 * MINUTE + 40_000),
+            Some("art of war"),
+            Some(Length::from_ms(3 * MINUTE + 40_000)),
             &ExportOptions {
                 part_length: Some(Length::from_ms(MINUTE)),
                 ..EXACT
@@ -578,7 +590,7 @@ fn speed_fills_the_workout_with_more_of_the_book() {
         assert!(length.abs_diff(MINUTE) < 200, "{percent}%: {length}");
         // Half of the workout is half of that part of the book.
         let heard = Length::from_ms(MINUTE / 2);
-        let (_, position) = setup.app.listened("the art of war", heard).unwrap();
+        let (_, position) = setup.app.listened(Some("the art of war"), heard).unwrap();
         assert_eq!(position.since(chunk.start).as_ms(), book_ms / 2);
     }
 }
@@ -636,7 +648,7 @@ fn rewind_repeats_the_end_of_the_last_chunk() {
     let second = setup.next_with("art of war", MINUTE, &options).unwrap();
     assert_eq!(second.chunk.start.as_ms(), 50_000);
     assert_eq!(second.chunk.end.as_ms(), 2 * MINUTE);
-    setup.app.undo("the art of war").unwrap();
+    setup.app.undo(Some("the art of war")).unwrap();
     assert_eq!(setup.position("The Art of War"), MINUTE);
 
     // Normally the repeated piece starts at a pause as well.
@@ -683,8 +695,8 @@ fn a_moved_book_keeps_its_place_and_history() {
 
     let next = setup.next("new name", 5_000).unwrap().chunk;
     assert_eq!((next.number, next.start.as_ms()), (2, 5_000));
-    setup.app.undo("new name").unwrap();
-    setup.app.undo("new name").unwrap();
+    setup.app.undo(Some("new name")).unwrap();
+    setup.app.undo(Some("new name")).unwrap();
     assert_eq!(setup.position("New Name"), 0);
 }
 
@@ -739,9 +751,9 @@ fn books_with_the_same_name_can_each_be_used() {
         assert_eq!(status.title, *title);
         assert_eq!(setup.next(title, 5_000).unwrap().title, *title);
         let heard = Length::from_ms(2_000);
-        let (shown, position) = setup.app.listened(title, heard).unwrap();
+        let (shown, position) = setup.app.listened(Some(title), heard).unwrap();
         assert_eq!((shown, position.as_ms()), (title.clone(), 3_000));
-        assert_eq!(setup.app.undo(title).unwrap().0, *title);
+        assert_eq!(setup.app.undo(Some(title)).unwrap().0, *title);
         assert_eq!(setup.position(title), 1_000);
     }
 
@@ -749,11 +761,11 @@ fn books_with_the_same_name_can_each_be_used() {
     let hidden = library.path().join(".hidden");
     std::fs::rename(library.path().join("Series A"), &hidden).unwrap();
     let listing = setup.app.list(|_| ()).unwrap();
-    assert_eq!(listing.missing[0].0, "CD1 (Series A)");
+    assert_eq!(listing.missing[0].title, "CD1 (Series A)");
     assert_eq!(listing.books[0].title, "CD1 (Series B)");
     assert_eq!(setup.next("cd1", 1_000).unwrap().title, "CD1 (Series B)");
     std::fs::remove_dir_all(library.path()).unwrap();
-    assert_eq!(setup.app.undo("CD1 (Series A)").unwrap().1.number, 1);
+    assert_eq!(setup.app.undo(Some("CD1 (Series A)")).unwrap().1.number, 1);
 }
 
 #[test]
@@ -805,7 +817,11 @@ fn a_place_in_a_disc_is_not_given_to_the_joined_book() {
     assert_eq!(listing.books.len(), 1);
     assert_eq!(listing.books[0].title, "Book");
     assert_eq!(listing.books[0].position, Position::START);
-    let kept = ("CD1".to_owned(), Position::from_ms(5_000));
+    let kept = MissingBook {
+        title: "CD1".to_owned(),
+        position: Position::from_ms(5_000),
+        is_current: true,
+    };
     assert_eq!(listing.missing, [kept]);
 
     // Nor does it go to an identical disc elsewhere, as this one did not move.
@@ -847,7 +863,7 @@ fn album_tags_give_titles_when_every_file_agrees() {
     }
     assert!(titles(&mut setup).contains(&"A Much Longer Album".to_owned()));
     assert_eq!(setup.position("A Much Longer Album"), 2_000);
-    setup.app.undo("a much longer album").unwrap();
+    setup.app.undo(Some("a much longer album")).unwrap();
     assert_eq!(setup.position("A Much Longer Album"), 1_000);
 }
 
@@ -919,7 +935,7 @@ fn clean_keeps_only_the_last_chunk_and_the_history() {
     let first = setup.next_with("one", 2 * MINUTE, &split).unwrap().chunk;
     let second = setup.next_with("one", 2 * MINUTE, &split).unwrap().chunk;
     let undone = setup.next("one", 5_000).unwrap().chunk;
-    setup.app.undo("one").unwrap();
+    setup.app.undo(Some("one")).unwrap();
     assert_eq!((first.files.len(), second.files.len()), (2, 2));
     // Not recorded, so it is never touched, whatever it is called.
     let stranger = "One - 009 - 00h00m00s-00h00m05s.mp3";
@@ -953,17 +969,20 @@ fn clean_keeps_only_the_last_chunk_and_the_history() {
     assert_eq!(setup.position("One"), 4 * MINUTE);
     let heard = Length::from_ms(5_000);
     assert_eq!(
-        setup.app.listened("one", heard).unwrap().1.as_ms(),
+        setup.app.listened(Some("one"), heard).unwrap().1.as_ms(),
         2 * MINUTE + 5_000
     );
     let cleaned = setup.app.clean(None, ALL).unwrap();
     assert_eq!(cleaned_names(&cleaned), file_names(&second.files));
     assert_eq!(setup.outputs(), [stranger]);
     assert_eq!(setup.position("One"), 2 * MINUTE + 5_000);
-    assert_eq!(setup.app.undo("one").unwrap().1, second);
+    assert_eq!(setup.app.undo(Some("one")).unwrap().1, second);
     assert_eq!(setup.position("One"), 2 * MINUTE);
-    assert_eq!(setup.app.listened("one", heard).unwrap().1.as_ms(), 5_000);
-    assert_eq!(setup.app.undo("one").unwrap().1, first);
+    assert_eq!(
+        setup.app.listened(Some("one"), heard).unwrap().1.as_ms(),
+        5_000
+    );
+    assert_eq!(setup.app.undo(Some("one")).unwrap().1, first);
     assert_eq!(setup.position("One"), 0);
 }
 
@@ -973,7 +992,7 @@ fn clean_keeps_a_file_that_was_exported_again_after_undo() {
     // The second time, the undone file was cleaned before it was made again.
     for clean_between in [false, true] {
         let undone = setup.next("one", 5_000).unwrap().chunk;
-        setup.app.undo("one").unwrap();
+        setup.app.undo(Some("one")).unwrap();
         if clean_between {
             assert_eq!(cleaned_names(&setup.clean(None)), file_names(&undone.files));
         }
@@ -989,8 +1008,8 @@ fn clean_keeps_a_file_that_was_exported_again_after_undo() {
             cleaned_names(&setup.clean(None)),
             file_names(&current.files)
         );
-        let last = setup.app.undo("one").unwrap().1;
-        setup.app.undo("one").unwrap();
+        let last = setup.app.undo(Some("one")).unwrap().1;
+        setup.app.undo(Some("one")).unwrap();
         assert_eq!(cleaned_names(&setup.clean(None)), file_names(&last.files));
         assert_eq!(setup.position("One"), 0);
     }
@@ -1018,8 +1037,8 @@ fn clean_can_be_limited_to_one_book() {
     // A book that is gone, even once it is back at the start and no longer listed.
     std::fs::remove_file(library.path().join("Two.mp3")).unwrap();
     assert_eq!(cleaned_names(&setup.clean(Some("two"))), names[2..3]);
-    setup.app.undo("two").unwrap();
-    setup.app.undo("two").unwrap();
+    setup.app.undo(Some("two")).unwrap();
+    setup.app.undo(Some("two")).unwrap();
     assert_eq!(cleaned_names(&setup.clean(Some("two"))), names[3..]);
     assert_eq!(setup.outputs(), names[1..2]);
 }
@@ -1074,4 +1093,180 @@ fn clean_reports_a_file_that_it_may_not_delete() {
     assert_eq!(cleaned.files.len(), 1);
     assert!(locked.files[0].is_file() && !other.files[0].exists());
     assert_eq!(cleaned_names(&setup.clean(None)), file_names(&locked.files));
+}
+
+/// Exports from the current book.
+fn next_current(setup: &mut Setup, ms: Option<u64>) -> Result<Exported, Error> {
+    let length = ms.map(Length::from_ms);
+    setup.app.export_next(None, length, &EXACT, |_| (), |_| ())
+}
+
+fn current_titles(setup: &mut Setup) -> Vec<String> {
+    let mut books = setup.app.list(|_| ()).unwrap().books;
+    books.retain(|book| book.is_current);
+    books.into_iter().map(|book| book.title).collect()
+}
+
+#[test]
+fn the_book_used_last_is_the_default() {
+    let (_library, mut setup) = two_books();
+    assert!(current_titles(&mut setup).is_empty());
+    assert!(matches!(
+        next_current(&mut setup, Some(5_000)),
+        Err(Error::NoCurrentBook)
+    ));
+    let heard = Length::from_ms(1_000);
+    assert!(matches!(
+        setup.app.listened(None, heard),
+        Err(Error::NoCurrentBook)
+    ));
+    assert!(matches!(setup.app.undo(None), Err(Error::NoCurrentBook)));
+
+    setup.next("one", 5_000).unwrap();
+    assert_eq!(current_titles(&mut setup), ["One"]);
+    let next = next_current(&mut setup, Some(5_000)).unwrap();
+    assert_eq!(
+        (next.title.as_str(), next.chunk.start.as_ms()),
+        ("One", 5_000)
+    );
+
+    // Matching alone, and commands that fail, change nothing.
+    assert_eq!(setup.app.match_book("two").unwrap(), "Two");
+    let past_end = Position::from_ms(10 * MINUTE);
+    assert!(setup.app.set_position("two", past_end, |_| ()).is_err());
+    assert_eq!(current_titles(&mut setup), ["One"]);
+
+    let start = Position::from_ms(MINUTE);
+    let status = setup.app.set_position("two", start, |_| ()).unwrap();
+    assert!(status.is_current);
+    assert_eq!(current_titles(&mut setup), ["Two"]);
+    assert_eq!(setup.app.listened(Some("one"), heard).unwrap().0, "One");
+    assert_eq!(current_titles(&mut setup), ["One"]);
+    setup.next("two", 5_000).unwrap();
+    setup.app.undo(Some("one")).unwrap();
+
+    // It survives a restart.
+    setup.app = App::open(Some(setup.dir.path().join("data"))).unwrap();
+    assert_eq!(current_titles(&mut setup), ["One"]);
+    let (title, position) = setup.app.listened(None, heard).unwrap();
+    assert_eq!((title.as_str(), position.as_ms()), ("One", 1_000));
+    let (title, chunk) = setup.app.undo(None).unwrap();
+    assert_eq!((title.as_str(), chunk.number), ("One", 1));
+    assert!(matches!(setup.app.undo(None), Err(Error::NoChunks(title)) if title == "One"));
+}
+
+#[test]
+fn the_default_length_is_used_when_none_is_given() {
+    let (_library, mut setup) = two_books();
+    setup.next("one", 5_000).unwrap();
+    assert!(matches!(
+        next_current(&mut setup, None),
+        Err(Error::NoDefaultLength)
+    ));
+    assert_eq!(setup.position("One"), 5_000);
+
+    let mut settings = setup.app.settings().unwrap();
+    settings.workout_length = Some(Length::from_ms(10_000));
+    setup.app.save_settings(settings).unwrap();
+    // It is listening time, like a length that is typed.
+    let fast = ExportOptions {
+        speed: Speed::from_percent(150).unwrap(),
+        ..EXACT
+    };
+    let next = setup.app.export_next(None, None, &fast, |_| (), |_| ());
+    let chunk = next.unwrap().chunk;
+    assert_eq!(chunk.end.as_ms(), 20_000);
+    assert_eq!(chunk.listening_time().as_ms(), 10_000);
+    assert_eq!(
+        next_current(&mut setup, Some(1_000)).unwrap().chunk.end,
+        Position::from_ms(21_000)
+    );
+}
+
+#[test]
+fn a_current_book_that_is_gone_is_not_replaced_by_another() {
+    let library = tempfile::tempdir().unwrap();
+    // Not identical, or the other one would count as the same book, moved.
+    make_tone(library.path(), "One.mp3", 20, &[]);
+    make_tone(library.path(), "Two.mp3", 30, &[]);
+    let mut setup = Setup::new(library.path());
+    setup.next("one", 5_000).unwrap();
+    setup.next("one", 5_000).unwrap();
+    let path = library.path().join("One.mp3");
+    std::fs::rename(&path, library.path().join(".gone")).unwrap();
+    assert!(matches!(
+        next_current(&mut setup, Some(5_000)),
+        Err(Error::CurrentBookMissing(title)) if title == "One"
+    ));
+    let listing = setup.app.list(|_| ()).unwrap();
+    assert!(listing.missing[0].is_current && !listing.books[0].is_current);
+    assert_eq!(listing.books[0].position, Position::START);
+
+    // These do not need the files.
+    let heard = Length::from_ms(1_000);
+    let (title, position) = setup.app.listened(None, heard).unwrap();
+    assert_eq!((title.as_str(), position.as_ms()), ("One", 6_000));
+    assert_eq!(setup.app.undo(None).unwrap().0, "One");
+    assert_eq!(setup.app.undo(None).unwrap().0, "One");
+    // Even back at the start, where it is not listed any more.
+    assert!(matches!(setup.app.undo(None), Err(Error::NoChunks(title)) if title == "One"));
+    assert!(matches!(
+        next_current(&mut setup, Some(5_000)),
+        Err(Error::CurrentBookMissing(title)) if title == "One"
+    ));
+
+    std::fs::rename(library.path().join(".gone"), &path).unwrap();
+    assert_eq!(next_current(&mut setup, Some(5_000)).unwrap().title, "One");
+}
+
+#[test]
+fn a_moved_book_stays_current() {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "Book/1.mp3", 20, &[]);
+    make_tone(library.path(), "Book/2.mp3", 10, &[]);
+    make_tone(library.path(), "Another.mp3", 30, &[]);
+    let mut setup = Setup::new(library.path());
+    setup.next("book", 3_000).unwrap();
+    let rename = |from: &str, to: &str| {
+        std::fs::rename(library.path().join(from), library.path().join(to)).unwrap();
+    };
+
+    // `next` follows it without `list` having seen the move, and measures nothing else.
+    rename("Book", "Renamed");
+    let mut measured = Vec::new();
+    let next = setup.app.export_next(
+        None,
+        Some(Length::from_ms(3_000)),
+        &EXACT,
+        |title| measured.push(title.to_owned()),
+        |_| (),
+    );
+    let next = next.unwrap();
+    assert_eq!(measured, ["Renamed"]);
+    assert_eq!(
+        (next.title.as_str(), next.chunk.start.as_ms()),
+        ("Renamed", 3_000)
+    );
+
+    rename("Renamed", "Again");
+    assert_eq!(current_titles(&mut setup), ["Again"]);
+    assert_eq!(setup.app.undo(None).unwrap().0, "Again");
+}
+
+#[test]
+fn a_current_book_that_needs_checking_is_not_exported() {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "Book/2.mp3", 10, &[]);
+    let mut setup = Setup::new(library.path());
+    setup.next("book", 3_000).unwrap();
+    make_tone(library.path(), "Book/1.mp3", 10, &[]);
+    for _ in 0..2 {
+        assert!(matches!(
+            next_current(&mut setup, Some(3_000)),
+            Err(Error::FilesChanged { title, .. }) if title == "Book"
+        ));
+    }
+    let same = Position::from_ms(3_000);
+    setup.app.set_position("book", same, |_| ()).unwrap();
+    assert!(next_current(&mut setup, Some(3_000)).is_ok());
 }
