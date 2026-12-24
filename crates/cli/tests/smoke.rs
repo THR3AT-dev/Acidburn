@@ -197,3 +197,48 @@ fn the_book_and_the_length_can_be_left_out() {
     assert!(text.contains("`acidburn next <book> <length>`"));
     assert!(run(&["list"]).contains("1984  [current]\n    not in the library"));
 }
+
+#[test]
+fn loads_the_last_workout_onto_the_headphones() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let library = dir.path().join("library");
+    let headphones = dir.path().join("headphones");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::create_dir(&headphones).unwrap();
+    make_tone(&library, "Dune.mp3");
+    std::fs::write(headphones.join("song.mp3"), "mine").unwrap();
+    let run = |args: &[&str]| stdout(&acidburn(&data, args));
+    let fail = |args: &[&str]| stderr(&acidburn(&data, args));
+    let out = dir.path().join("out");
+    let (library, out) = (library.to_str().unwrap(), out.to_str().unwrap());
+    run(&["config", "--library", library, "--output", out]);
+    assert!(fail(&["load"]).contains("`acidburn config --headphones <folder>`"));
+    assert!(fail(&["config", "--headphones", out]).contains("cannot be"));
+    let folder = headphones.to_str().unwrap();
+    assert!(run(&["config", "--headphones", folder]).contains(&format!("Headphones: {folder}")));
+    assert!(fail(&["load"]).contains("`acidburn load <book>`"));
+    run(&["set", "dune", "0"]);
+    assert!(fail(&["load"]).contains("`acidburn next`"));
+
+    let count = || std::fs::read_dir(&headphones).unwrap().count();
+    run(&["next", "2m", "--split", "1m", "--end", "exact"]);
+    let text = run(&["load"]);
+    assert_eq!(text.matches("Loaded ").count(), 2);
+    assert!(text.contains("Dune: ready. Eject them"), "{text}");
+    // With the song and the hidden file.
+    assert_eq!(count(), 4);
+    run(&["next", "1m", "--end", "exact"]);
+    let text = run(&["load", "dune"]);
+    assert!(text.contains("Removed 2 old files"), "{text}");
+    assert_eq!(count(), 3);
+    assert!(headphones.join("song.mp3").is_file());
+
+    run(&["clean", "--all"]);
+    assert!(fail(&["load"]).contains("`acidburn undo`"));
+    assert_eq!(count(), 3);
+    std::fs::rename(&headphones, dir.path().join("unplugged")).unwrap();
+    run(&["next", "1m", "--end", "exact"]);
+    assert!(fail(&["load"]).contains("the headphones were not found"));
+    assert!(run(&["config", "--headphones", "off"]).contains("Headphones: not set"));
+}

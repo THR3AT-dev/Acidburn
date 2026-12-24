@@ -7,6 +7,7 @@ use std::time::UNIX_EPOCH;
 use crate::cleaner::{self, CleanOptions, Cleaned};
 use crate::exporter::{self, Export};
 use crate::ffmpeg::Tools;
+use crate::headphones::{self, Ejected, Headphones, Loaded};
 use crate::library::{self, FoundBook, FoundFile};
 use crate::options::ExportOptions;
 use crate::parallel::parallel;
@@ -377,6 +378,57 @@ impl App {
             cleaned.files.iter().map(|file| file.path.clone()).collect()
         })?;
         Ok(Cleaned { title, ..cleaned })
+    }
+
+    /// The headphones that were set up, which may not be connected.
+    pub fn headphones(&self) -> Result<Option<Headphones>> {
+        self.store.headphones()
+    }
+
+    /// Remembers the drive with this folder as the headphones, by a small hidden file that is
+    /// written there. `None` forgets them, and leaves that file.
+    pub fn set_headphones(&mut self, folder: Option<&Path>) -> Result<()> {
+        let Some(folder) = folder else {
+            return self.store.save_headphones(None);
+        };
+        let folder = existing_dir(folder)?;
+        let settings = self.store.settings()?;
+        if [settings.library_dir, settings.output_dir].contains(&Some(folder.clone())) {
+            return Err(Error::InvalidSetting(
+                "the headphones cannot be the library or output folder".into(),
+            ));
+        }
+        let headphones = headphones::set_up(&folder, self.store.random_id()?)?;
+        self.store.save_headphones(Some(&headphones))
+    }
+
+    /// Puts the last chunk of a book on the headphones, instead of what was loaded before.
+    /// Files that Acidburn did not load are left alone. `progress` receives the fraction
+    /// done, from 0 to 1.
+    pub fn load(&mut self, query: Option<&str>, progress: impl FnMut(f64)) -> Result<Loaded> {
+        let mut headphones = self.store.headphones()?.ok_or(Error::NoHeadphones)?;
+        let (title, book) = self.find_saved(query)?;
+        let chunk = self
+            .store
+            .last_chunk(book.id)?
+            .ok_or_else(|| Error::NoChunks(title.clone()))?;
+        let folder = headphones::locate(&headphones, &headphones::drives())?;
+        if folder != headphones.folder {
+            headphones.folder.clone_from(&folder);
+            self.store.save_headphones(Some(&headphones))?;
+        }
+        let (files, removed) = headphones::load(&folder, &chunk.files, progress)?;
+        Ok(Loaded {
+            title,
+            folder,
+            files,
+            removed,
+        })
+    }
+
+    /// Makes the headphones safe to unplug after [`Self::load`].
+    pub fn eject(&self, loaded: &Loaded) -> Ejected {
+        headphones::eject(&loaded.folder)
     }
 
     fn scan(&self) -> Result<(PathBuf, library::Scan)> {

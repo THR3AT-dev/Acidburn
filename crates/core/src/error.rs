@@ -60,6 +60,25 @@ pub enum Error {
     WrongLength { expected: Length, actual: Length },
     #[error("{}: this folder is missing. If it is on a drive, connect it and try again", .0.display())]
     MissingFolder(PathBuf),
+    #[error("no headphones are set up yet")]
+    NoHeadphones,
+    #[error("the headphones were not found. Check that they are plugged in")]
+    HeadphonesNotFound,
+    #[error("{} is gone, so there is nothing to load. The headphones were not changed", .0.display())]
+    ExportGone(PathBuf),
+    #[error("this workout was exported straight to the headphones, so it is already there")]
+    AlreadyOnHeadphones,
+    #[error(
+        "{} is already there, but it is a different file that Acidburn did not load. Move or \
+         delete it first. The headphones were not changed",
+        .0.display()
+    )]
+    NameTaken(PathBuf),
+    #[error(
+        "{} did not arrive intact, so the workout was removed again. Check the cable and try again",
+        .0.display()
+    )]
+    BadCopy(PathBuf),
     #[error("the saved data was written by a newer version of Acidburn (format {0})")]
     NewerDatabase(usize),
     #[error("problem with the saved data: {0}")]

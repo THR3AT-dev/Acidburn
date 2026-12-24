@@ -1,0 +1,505 @@
+//! Finding the headphones among the connected drives, and putting a workout on them.
+//!
+//! Many simple players ignore file names and tags, and play files in the order of their
+//! directory entries. So files are written one at a time, in listening order, straight under
+//! their final names.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+
+use crate::{Error, Result};
+
+/// Written to the headphones once, to know them by on any system and under any drive letter.
+const MARKER: &str = ".acidburn-headphones";
+const BLOCK: usize = 256 * 1024;
+
+/// The headphones that were set up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Headphones {
+    pub id: String,
+    /// Where they were last seen.
+    pub folder: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    pub title: String,
+    /// Where the headphones are.
+    pub folder: PathBuf,
+    /// The new files, in listening order.
+    pub files: Vec<PathBuf>,
+    /// How many files of earlier workouts were removed.
+    pub removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ejected {
+    /// They can be unplugged.
+    Yes,
+    /// Acidburn cannot do it here, so the user has to.
+    Unsupported,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Marker {
+    id: String,
+    /// The names of the files that Acidburn put there. Only these are ever deleted.
+    loaded: Vec<String>,
+}
+
+impl Marker {
+    /// Returns nothing if there is none, or none that makes sense.
+    fn read(folder: &Path) -> Result<Option<Self>> {
+        let path = folder.join(MARKER);
+        let text = match fs::read(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&path)(e)),
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&text) else {
+            return Ok(None);
+        };
+        let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let loaded = value["loaded"].as_array().into_iter().flatten();
+        Ok(Some(Self {
+            id: id.to_owned(),
+            loaded: loaded
+                .filter_map(|name| name.as_str())
+                .filter(|name| is_plain_mp3_name(name))
+                .map(str::to_owned)
+                .collect(),
+        }))
+    }
+
+    fn write(&self, folder: &Path) -> Result<()> {
+        let path = folder.join(MARKER);
+        let temp = folder.join(format!("{MARKER}.new"));
+        let text = json!({ "id": self.id, "loaded": self.loaded }).to_string();
+        // Renamed into place, so that unplugging halfway cannot leave half a marker.
+        let write = || {
+            let mut file = File::create(&temp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &path)
+        };
+        write().map_err(Error::io(&path))
+    }
+}
+
+/// The marker could have been edited, and must never lead to a file in another folder.
+fn is_plain_mp3_name(name: &str) -> bool {
+    !name.contains(['/', '\\', ':']) && name.to_lowercase().ends_with(".mp3")
+}
+
+/// Marks `folder` as the headphones. If they were set up before, such as on another computer,
+/// they keep their ID and their list of loaded files.
+pub fn set_up(folder: &Path, new_id: String) -> Result<Headphones> {
+    let id = match Marker::read(folder)? {
+        Some(marker) => marker.id,
+        None => {
+            let marker = Marker {
+                id: new_id,
+                loaded: Vec::new(),
+            };
+            marker.write(folder)?;
+            marker.id
+        }
+    };
+    Ok(Headphones {
+        id,
+        folder: folder.to_owned(),
+    })
+}
+
+/// Finds the headphones where they were last seen, or else on any of `drives`.
+pub fn locate(headphones: &Headphones, drives: &[PathBuf]) -> Result<PathBuf> {
+    std::iter::once(&headphones.folder)
+        .chain(drives)
+        // Drives that cannot be read are not the headphones.
+        .find(
+            |folder| matches!(Marker::read(folder), Ok(Some(marker)) if marker.id == headphones.id),
+        )
+        .cloned()
+        .ok_or(Error::HeadphonesNotFound)
+}
+
+/// The top folders of the connected drives.
+pub fn drives() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        ('C'..='Z')
+            .map(|letter| PathBuf::from(format!("{letter}:\\")))
+            .collect()
+    } else if cfg!(target_os = "macos") {
+        let volumes = fs::read_dir("/Volumes").into_iter().flatten().flatten();
+        volumes.map(|entry| entry.path()).collect()
+    } else {
+        mounts().into_iter().map(|(_, folder)| folder).collect()
+    }
+}
+
+/// The mounted devices of a Linux system, with their folders.
+fn mounts() -> Vec<(String, PathBuf)> {
+    parse_mounts(&fs::read_to_string("/proc/self/mounts").unwrap_or_default())
+}
+
+fn parse_mounts(text: &str) -> Vec<(String, PathBuf)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (device, folder) = (fields.next()?, fields.next()?);
+            // Leaves out network drives, which can hang if their server is gone.
+            device
+                .starts_with("/dev/")
+                .then(|| (device.to_owned(), PathBuf::from(unescape(folder))))
+        })
+        .collect()
+}
+
+/// Spaces and a few other characters are written as a backslash and three octal digits.
+fn unescape(text: &str) -> String {
+    text.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Replaces the files loaded earlier with `sources`, in that order. Other files are left
+/// alone. Nothing is deleted until all of `sources` are known to be there.
+/// `progress` receives the fraction done, from 0 to 1.
+///
+/// Returns the new files, and how many old ones were removed.
+pub fn load(
+    folder: &Path,
+    sources: &[PathBuf],
+    mut progress: impl FnMut(f64),
+) -> Result<(Vec<PathBuf>, usize)> {
+    let mut marker = Marker::read(folder)?.ok_or(Error::HeadphonesNotFound)?;
+    let real = |path: &Path| fs::canonicalize(path).map_err(Error::io(path));
+    let real_folder = real(folder)?;
+    let mut names = Vec::new();
+    let mut total = 0;
+    for source in sources {
+        match fs::metadata(source) {
+            Ok(metadata) if metadata.is_file() => total += metadata.len(),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::io(source)(e)),
+            _ => return Err(Error::ExportGone(source.clone())),
+        }
+        if real(source)?.parent() == Some(&real_folder) {
+            return Err(Error::AlreadyOnHeadphones);
+        }
+        let name = source.file_name().and_then(|name| name.to_str());
+        names.push(name.unwrap_or_default().to_owned());
+    }
+
+    // Case is ignored, as it is on FAT.
+    let mut ours: HashSet<String> = marker.loaded.iter().map(|n| n.to_lowercase()).collect();
+    for (source, name) in sources.iter().zip(&names) {
+        let target = folder.join(name);
+        if ours.contains(&name.to_lowercase()) || fs::symlink_metadata(&target).is_err() {
+            continue;
+        }
+        // Replacing an exact copy, such as one that was dragged there, loses nothing.
+        if !target.is_file() || !same_content(source, &target, |_| ())? {
+            return Err(Error::NameTaken(target));
+        }
+    }
+
+    // Saved first, so that whatever happens next, no file is left that the next load does
+    // not know about.
+    let old = marker.loaded.clone();
+    marker.loaded.extend(
+        names
+            .iter()
+            .filter(|name| ours.insert(name.to_lowercase()))
+            .cloned(),
+    );
+    marker.write(folder)?;
+    let old: HashSet<String> = old.iter().map(|name| name.to_lowercase()).collect();
+    let mut removed = 0;
+    for name in &marker.loaded {
+        if delete(&folder.join(name))? && old.contains(&name.to_lowercase()) {
+            removed += 1;
+        }
+    }
+
+    let targets: Vec<PathBuf> = names.iter().map(|name| folder.join(name)).collect();
+    // Every byte is written once and read once.
+    let (mut done, all) = (0, (2 * total).max(1) as f64);
+    let mut step = |bytes: u64| {
+        done += bytes;
+        progress((done as f64 / all).min(1.0));
+    };
+    let mut copy_all = || -> Result<()> {
+        for (source, target) in sources.iter().zip(&targets) {
+            copy(source, target, &mut step)?;
+        }
+        for (source, target) in sources.iter().zip(&targets) {
+            if !same_content(source, target, &mut step)? {
+                return Err(Error::BadCopy(target.clone()));
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = copy_all() {
+        // Do not leave half a workout behind. What cannot be deleted now is still listed.
+        for target in &targets {
+            let _ = fs::remove_file(target);
+        }
+        return Err(e);
+    }
+    marker.loaded = names;
+    marker.write(folder)?;
+    Ok((targets, removed))
+}
+
+/// Returns whether there was a file. Folders and links are left alone.
+fn delete(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            fs::remove_file(path).map_err(Error::io(path))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io(path)(e)),
+        _ => Ok(false),
+    }
+}
+
+fn copy(source: &Path, target: &Path, step: &mut impl FnMut(u64)) -> Result<()> {
+    let mut from = File::open(source).map_err(Error::io(source))?;
+    let mut to = File::create_new(target).map_err(Error::io(target))?;
+    let mut block = vec![0; BLOCK];
+    loop {
+        let length = from.read(&mut block).map_err(Error::io(source))?;
+        if length == 0 {
+            break;
+        }
+        to.write_all(&block[..length]).map_err(Error::io(target))?;
+        // Otherwise everything is written at the end, and the progress means nothing.
+        to.sync_data().map_err(Error::io(target))?;
+        step(length as u64);
+    }
+    to.sync_all().map_err(Error::io(target))
+}
+
+/// Compares with what is really on the drive of `target`, where the system allows it.
+fn same_content(source: &Path, target: &Path, mut step: impl FnMut(u64)) -> Result<bool> {
+    let mut a = File::open(source).map_err(Error::io(source))?;
+    let mut b = File::open(target).map_err(Error::io(target))?;
+    let size = |file: &File, path| file.metadata().map(|m| m.len()).map_err(Error::io(path));
+    let mut left = size(&a, source)?;
+    if left != size(&b, target)? {
+        return Ok(false);
+    }
+    forget_cached(&b);
+    let (mut block_a, mut block_b) = (vec![0; BLOCK], vec![0; BLOCK]);
+    while left > 0 {
+        let length = left.min(BLOCK as u64) as usize;
+        let (part_a, part_b) = (&mut block_a[..length], &mut block_b[..length]);
+        a.read_exact(part_a).map_err(Error::io(source))?;
+        b.read_exact(part_b).map_err(Error::io(target))?;
+        if part_a != part_b {
+            return Ok(false);
+        }
+        left -= length as u64;
+        step(length as u64);
+    }
+    Ok(true)
+}
+
+/// Makes the next reads come from the drive. Without this, a file that was just written is
+/// read from memory, which proves nothing. It is only a request, so errors do not matter.
+fn forget_cached(file: &File) {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+    #[cfg(target_os = "macos")]
+    let _ = rustix::fs::fcntl_nocache(file, true);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = file;
+}
+
+/// Ejects the drive whose top folder is `folder`. Anything else, such as a folder on the
+/// computer's own disk, is left alone.
+pub fn eject(folder: &Path) -> Ejected {
+    if cfg!(target_os = "macos") && folder.parent() == Some(Path::new("/Volumes")) {
+        return match run(Command::new("diskutil").arg("eject").arg(folder)) {
+            Ok(()) => Ejected::Yes,
+            Err(e) => Ejected::Failed(e),
+        };
+    }
+    if cfg!(target_os = "linux")
+        && let Some((device, _)) = mounts().into_iter().rfind(|(_, at)| at == folder)
+    {
+        let udisks = |action: &str| {
+            let mut command = Command::new("udisksctl");
+            run(command.args([action, "--no-user-interaction", "-b", &device]))
+        };
+        return match udisks("unmount") {
+            Ok(()) => {
+                // Already safe to unplug. This only turns the port off.
+                let _ = udisks("power-off");
+                Ejected::Yes
+            }
+            Err(e) => Ejected::Failed(e),
+        };
+    }
+    Ejected::Unsupported
+}
+
+fn run(command: &mut Command) -> std::result::Result<(), String> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        folder: PathBuf,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("headphones");
+            fs::create_dir(&folder).unwrap();
+            set_up(&folder, "abc".into()).unwrap();
+            Self { dir, folder }
+        }
+
+        fn sources(&self, files: &[(&str, &str)]) -> Vec<PathBuf> {
+            let write = |(name, text): &(&str, &str)| {
+                let path = self.dir.path().join(name);
+                fs::write(&path, text).unwrap();
+                path
+            };
+            files.iter().map(write).collect()
+        }
+
+        fn load(&self, sources: &[PathBuf]) -> Result<(Vec<PathBuf>, usize)> {
+            load(&self.folder, sources, |_| ())
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(&self.folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != MARKER)
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[test]
+    fn replaces_only_what_it_loaded() {
+        let setup = Setup::new();
+        fs::write(setup.folder.join("song.mp3"), "mine").unwrap();
+        let first = setup.sources(&[("a 1.mp3", "one"), ("a 2.mp3", "two")]);
+        assert_eq!(setup.load(&first).unwrap().1, 0);
+        assert_eq!(setup.names(), ["a 1.mp3", "a 2.mp3", "song.mp3"]);
+        let second = setup.sources(&[("b.mp3", "three")]);
+        let mut last = 0.0;
+        let (files, removed) = load(&setup.folder, &second, |done| last = done).unwrap();
+        assert_eq!((files, removed), (vec![setup.folder.join("b.mp3")], 2));
+        assert_eq!(last, 1.0);
+        assert_eq!(setup.names(), ["b.mp3", "song.mp3"]);
+        assert_eq!(fs::read(setup.folder.join("b.mp3")).unwrap(), b"three");
+        // The same workout again.
+        assert_eq!(setup.load(&second).unwrap().1, 1);
+        assert_eq!(setup.names(), ["b.mp3", "song.mp3"]);
+    }
+
+    #[test]
+    fn deletes_nothing_if_an_export_is_gone() {
+        let setup = Setup::new();
+        setup.load(&setup.sources(&[("a.mp3", "one")])).unwrap();
+        let mut sources = setup.sources(&[("b.mp3", "two")]);
+        sources.push(setup.dir.path().join("gone.mp3"));
+        assert!(matches!(setup.load(&sources), Err(Error::ExportGone(_))));
+        assert_eq!(setup.names(), ["a.mp3"]);
+    }
+
+    #[test]
+    fn never_overwrites_a_different_file() {
+        let setup = Setup::new();
+        setup.load(&setup.sources(&[("a.mp3", "one")])).unwrap();
+        let taken = setup.folder.join("b.mp3");
+        fs::write(&taken, "own").unwrap();
+        let sources = setup.sources(&[("b.mp3", "two")]);
+        assert!(matches!(setup.load(&sources), Err(Error::NameTaken(_))));
+        assert_eq!(setup.names(), ["a.mp3", "b.mp3"]);
+        assert_eq!(fs::read(&taken).unwrap(), b"own");
+        // An exact copy may be replaced, and is not counted as an earlier workout.
+        fs::write(&taken, "two").unwrap();
+        assert_eq!(setup.load(&sources).unwrap().1, 1);
+        assert_eq!(setup.names(), ["b.mp3"]);
+    }
+
+    #[test]
+    fn keeps_a_workout_that_was_exported_straight_to_the_headphones() {
+        let setup = Setup::new();
+        let file = setup.folder.join("a.mp3");
+        fs::write(&file, "one").unwrap();
+        let result = setup.load(std::slice::from_ref(&file));
+        assert!(matches!(result, Err(Error::AlreadyOnHeadphones)));
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn a_marker_cannot_lead_to_other_folders() {
+        let setup = Setup::new();
+        let outside = setup.dir.path().join("mine.mp3");
+        fs::write(&outside, "mine").unwrap();
+        fs::write(setup.folder.join("notes.txt"), "mine").unwrap();
+        fs::create_dir(setup.folder.join("folder.mp3")).unwrap();
+        let loaded = ["../mine.mp3", "..\\mine.mp3", "notes.txt", "folder.mp3"];
+        let text = json!({ "id": "abc", "loaded": loaded }).to_string();
+        fs::write(setup.folder.join(MARKER), text).unwrap();
+        setup.load(&setup.sources(&[("a.mp3", "one")])).unwrap();
+        assert!(outside.is_file());
+        assert_eq!(setup.names(), ["a.mp3", "folder.mp3", "notes.txt"]);
+    }
+
+    #[test]
+    fn finds_the_headphones_in_a_new_place() {
+        let setup = Setup::new();
+        let headphones = set_up(&setup.folder, "new".into()).unwrap();
+        // Setting them up again keeps their ID.
+        assert_eq!(headphones.id, "abc");
+        let moved = setup.dir.path().join("E");
+        fs::rename(&setup.folder, &moved).unwrap();
+        // Another pair is now where they were.
+        fs::create_dir(&setup.folder).unwrap();
+        set_up(&setup.folder, "other".into()).unwrap();
+        let drives = [setup.dir.path().join("none"), moved.clone()];
+        assert_eq!(locate(&headphones, &drives).unwrap(), moved);
+        let nowhere = locate(&headphones, &drives[..1]);
+        assert!(matches!(nowhere, Err(Error::HeadphonesNotFound)));
+    }
+
+    #[test]
+    fn reads_the_mounted_drives_of_linux() {
+        let text = "proc /proc proc rw 0 0\n\
+                    //server/data /mnt/data cifs rw 0 0\n\
+                    /dev/sda1 /run/media/me/MY\\040DRIVE vfat rw 0 0\n";
+        let drive = PathBuf::from("/run/media/me/MY DRIVE");
+        assert_eq!(parse_mounts(text), [("/dev/sda1".to_owned(), drive)]);
+    }
+}

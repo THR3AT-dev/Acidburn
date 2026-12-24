@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use acidburn_core::{App, CleanOptions, Ending, Error, ExportOptions, Length, Position, Speed};
+use acidburn_core::{
+    App, CleanOptions, Ejected, Ending, Error, ExportOptions, Length, Position, Speed,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Cut audiobooks into workout-length MP3s and remember your place.
@@ -30,6 +32,9 @@ enum Command {
         /// Workout length when `next` is given none, for example 1h, or "off"
         #[arg(long)]
         length: Option<Toggle>,
+        /// Folder of your plugged-in headphones, such as E:\, for `load`. Or "off"
+        #[arg(long, value_name = "FOLDER")]
+        headphones: Option<PathBuf>,
         #[command(flatten)]
         export: ExportArgs,
     },
@@ -70,6 +75,14 @@ enum Command {
     Undo {
         /// Any part of the title or of its path in the library [default: the current book]
         book: Option<String>,
+    },
+    /// Put the last chunk on your headphones, replacing what `load` put there before
+    Load {
+        /// Any part of the title or of its path in the library [default: the current book]
+        book: Option<String>,
+        /// Leave the headphones connected
+        #[arg(long)]
+        no_eject: bool,
     },
     /// Delete exported files, except those of each book's last chunk
     Clean {
@@ -164,6 +177,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             library,
             output,
             length,
+            headphones,
             export,
         } => {
             let mut settings = app.settings()?;
@@ -175,6 +189,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
                 }
                 export.apply(&mut settings.export);
                 settings = app.save_settings(settings)?;
+            }
+            if let Some(folder) = headphones {
+                let is_off = folder.as_os_str().eq_ignore_ascii_case("off");
+                app.set_headphones((!is_off).then_some(folder.as_path()))?;
             }
             let show = |dir: Option<PathBuf>| {
                 dir.map_or("not set".into(), |dir| dir.display().to_string())
@@ -195,6 +213,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             println!("Split:   {}", toggle(settings.export.part_length));
             println!("Rewind:  {}", toggle(settings.export.rewind));
             println!("Speed:   {}", settings.export.speed);
+            println!("Headphones: {}", show(app.headphones()?.map(|h| h.folder)));
         }
         Command::List { files } => {
             let listing = app.list(measuring)?;
@@ -254,17 +273,9 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             };
             let mut options = app.settings()?.export;
             export.apply(&mut options);
-            let show_progress = std::io::stderr().is_terminal();
-            let result = app.export_next(book.as_deref(), length, &options, measuring, |done| {
-                if show_progress {
-                    eprint!("\rExporting... {:3.0}%", done * 100.0);
-                    let _ = std::io::stderr().flush();
-                }
+            let result = with_progress("Exporting", |progress| {
+                app.export_next(book.as_deref(), length, &options, measuring, progress)
             });
-            if show_progress {
-                // Clear the progress line.
-                eprint!("\r\x1b[K");
-            }
             let exported = result.map_err(|e| match e {
                 Error::NoDefaultLength => {
                     let typed = if book.is_some() { "<book> " } else { "" };
@@ -304,6 +315,58 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             println!("{title}: back at {}", chunk.previous_position);
             println!("Run `acidburn clean` to delete files you no longer need.");
         }
+        Command::Load { book, no_eject } => {
+            let result = with_progress("Loading", |progress| app.load(book.as_deref(), progress));
+            let loaded = result.map_err(|e| -> Box<dyn StdError> {
+                match e {
+                    Error::NoHeadphones => {
+                        format!("{e}. Plug them in and run `acidburn config --headphones <folder>`")
+                            .into()
+                    }
+                    Error::HeadphonesNotFound => format!(
+                        "{e}. If they were formatted, set them up again with `acidburn config \
+                         --headphones <folder>`"
+                    )
+                    .into(),
+                    Error::NoChunks(_) => {
+                        format!("{e}. Export a workout first with `acidburn next`").into()
+                    }
+                    Error::ExportGone(_) => format!(
+                        "{e}. To make the workout again, run `acidburn undo` and then \
+                         `acidburn next`"
+                    )
+                    .into(),
+                    e => name_a_book(e, "load <book>"),
+                }
+            })?;
+            if loaded.removed > 0 {
+                let files = if loaded.removed == 1 { "file" } else { "files" };
+                println!("Removed {} old {files}", loaded.removed);
+            }
+            for file in &loaded.files {
+                println!("Loaded {}", file.display());
+            }
+            let ejected = match no_eject {
+                true => Ejected::Unsupported,
+                false => app.eject(&loaded),
+            };
+            match ejected {
+                Ejected::Yes => println!("{}: ready. You can unplug them now.", loaded.title),
+                Ejected::Unsupported => {
+                    println!(
+                        "{}: ready. Eject them before you unplug them.",
+                        loaded.title
+                    );
+                }
+                Ejected::Failed(reason) => {
+                    println!(
+                        "{}: ready. Eject them before you unplug them.",
+                        loaded.title
+                    );
+                    eprintln!("Could not eject them: {reason}");
+                }
+            }
+        }
         Command::Clean { book, all, dry_run } => {
             let options = CleanOptions {
                 include_last: all,
@@ -337,6 +400,22 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Shows how far `work` is, if someone is looking.
+fn with_progress<T>(what: &str, work: impl FnOnce(&mut dyn FnMut(f64)) -> T) -> T {
+    let show_progress = std::io::stderr().is_terminal();
+    let result = work(&mut |done| {
+        if show_progress {
+            eprint!("\r{what}... {:3.0}%", done * 100.0);
+            let _ = std::io::stderr().flush();
+        }
+    });
+    if show_progress {
+        // Clear the progress line.
+        eprint!("\r\x1b[K");
+    }
+    result
 }
 
 /// Reads the only argument of `next`. Text that reads as a length is one, unless it is the

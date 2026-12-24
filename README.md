@@ -37,6 +37,7 @@ A book split into disc folders, such as `Dune/CD1` and `Dune/CD2`, is also one b
 acidburn next dune             # start a book: export the first workout
 acidburn next                  # next workout: carries on from there
 acidburn next 45m              # a shorter one this time
+acidburn load                  # put the last workout on your headphones
 acidburn listened 40m          # only heard 40 minutes of the last chunk
 acidburn undo                  # go back to before the last chunk
 acidburn list                  # your books and your place in each
@@ -55,6 +56,29 @@ acidburn undo dracula
 If you give `next` only one thing and it reads as a length, such as `45m` or `90`, it is the length. The exception is a book with exactly that title or path: `acidburn next 1984` picks the book called "1984", and `1984m` is the length. Anything else is taken as the book.
 
 Chunks end at a pause in the narration, up to 30 seconds earlier or later than you asked, so they don't stop mid-sentence. If there is no pause nearby, they end on time.
+
+## Headphones
+
+Plug in your headphones and set them up once, with the folder they show up as:
+
+```sh
+acidburn config --headphones E:\                       # Windows
+acidburn config --headphones /run/media/me/HEADPHONES  # Linux
+```
+
+This writes a small hidden file to them, `.acidburn-headphones`, so that Acidburn knows them again even if the drive letter or folder changes. If you format them, set them up again.
+
+From then on, after each `acidburn next`:
+
+```sh
+acidburn load                  # the last workout of the current book
+acidburn load dune             # of another book
+acidburn load --no-eject       # leave them connected
+```
+
+`load` removes the workout it loaded before, copies the new one, reads it back to check it, and ejects the headphones. On Windows, eject them yourself. Files that `load` did not put there, such as your music, are left alone.
+
+Use `load` for split workouts instead of dragging the files. Many simple players ignore names and tags, and play files in the order they were written, which a file manager does not promise to keep.
 
 ## Options
 

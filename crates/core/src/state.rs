@@ -7,6 +7,7 @@ use std::time::Duration;
 use rusqlite::types::{Assign, FromSql, FromSqlResult, ToSql, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::headphones::Headphones;
 use crate::options::{Ending, ExportOptions, Speed};
 use crate::time::{Length, Position};
 use crate::{Error, Result, exporter};
@@ -237,6 +238,45 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn headphones(&self) -> Result<Option<Headphones>> {
+        let value: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT id.value, folder.value FROM settings AS id, settings AS folder
+                 WHERE id.key = 'headphones_id' AND folder.key = 'headphones_folder'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(value.map(|(id, folder)| Headphones {
+            id,
+            folder: folder.into(),
+        }))
+    }
+
+    pub fn save_headphones(&mut self, headphones: Option<&Headphones>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "DELETE FROM settings WHERE key IN ('headphones_id', 'headphones_folder')",
+            [],
+        )?;
+        if let Some(headphones) = headphones {
+            tx.execute(
+                "INSERT INTO settings (key, value)
+                 VALUES ('headphones_id', ?1), ('headphones_folder', ?2)",
+                [&headphones.id, &*headphones.folder.to_string_lossy()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn random_id(&self) -> Result<String> {
+        Ok(self
+            .db
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
     }
 
     pub fn books(&self) -> Result<Vec<Book>> {
