@@ -64,4 +64,4 @@ If you move or rename a book inside the library, your place moves with it.
 
 Your audiobooks are never changed. Copy-protected Audible files are not supported.
 
-See [Plan.md](Plan.md) for the design and what comes next.
+See [Plan.md](Plan.md) for the design, and [handover.md](handover.md) for the current state and next steps.
