@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use acidburn_core::{
-    BookStatus, CancelToken, Chunk, Ending, Length, Playlist, Position, Settings, Speed,
+    BookStatus, CancelToken, Chunk, Ending, Length, OtherFile, Playlist, Position, Settings, Speed,
 };
 use eframe::egui::{
     self, Align, Button, CentralPanel, DragValue, Frame, Layout, Margin, Panel, RichText,
@@ -41,6 +41,10 @@ pub struct Window {
     heard: Option<u64>,
     /// The number of old files and their size, while asking.
     can_clean: Option<(usize, u64)>,
+    /// The last thing that was started.
+    last: Option<Request>,
+    /// Files on the headphones that have to go first, while asking.
+    others: Option<Vec<OtherFile>>,
     picking: Option<Receiver<(Folder, Option<PathBuf>)>>,
 }
 
@@ -106,6 +110,8 @@ impl Window {
             place: None,
             heard: None,
             can_clean: None,
+            last: None,
+            others: None,
             picking: None,
         }
     }
@@ -162,6 +168,10 @@ impl Window {
                     }
                     Outcome::CanClean { files, bytes } => {
                         self.can_clean = Some((files, bytes));
+                        None
+                    }
+                    Outcome::OtherFiles(files) => {
+                        self.others = Some(files);
                         None
                     }
                     Outcome::Failed(text) => Some(Message {
@@ -241,6 +251,8 @@ impl Window {
         };
         self.message = None;
         self.can_clean = None;
+        self.others = None;
+        self.last = Some(request.clone());
         self.busy = Some(Busy {
             what: what.into(),
             done: cancel.is_some().then_some(0.0),
@@ -276,6 +288,11 @@ impl Window {
         }
     }
 
+    /// Whether something can be changed or started.
+    fn is_free(&self) -> bool {
+        self.busy.is_none() && self.others.is_none()
+    }
+
     fn chosen(&self) -> Option<BookStatus> {
         let listing = self.state.as_ref()?.listing.as_ref().ok()?;
         let (id, _) = self.book.as_ref()?;
@@ -307,7 +324,7 @@ impl Window {
                             (_, false) => "Headphones not connected",
                         }));
                     }
-                    ui.add_enabled_ui(self.busy.is_none(), |ui| {
+                    ui.add_enabled_ui(self.is_free(), |ui| {
                         if is_set_up && !connected && link(ui, "Look again").clicked() {
                             self.ask(Request::FindHeadphones, "Looking for the headphones");
                         }
@@ -332,7 +349,7 @@ impl Window {
                 if self.state.is_none() {
                     return;
                 }
-                ui.add_enabled_ui(self.busy.is_none(), |ui| {
+                ui.add_enabled_ui(self.is_free(), |ui| {
                     ui.heading("What's for this workout?");
                     self.kinds(ui, book.as_ref());
                     ui.add_space(4.0);
@@ -545,6 +562,7 @@ impl Window {
                 if is_set_up && link(ui, "Send it again").clicked() {
                     let request = Request::LoadAgain {
                         book: book.id,
+                        approved: Vec::new(),
                         cancel: CancelToken::new(),
                     };
                     self.ask(request, "Copying to the headphones");
@@ -595,7 +613,7 @@ impl Window {
             Kind::Music => (playlist.is_some(), MUSIC),
         };
         if is_ready {
-            ui.add_enabled_ui(self.busy.is_none(), |ui| {
+            ui.add_enabled_ui(self.is_free(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(self.minutes.to_string()).size(26.0).strong());
                     ui.label(RichText::new("minutes").color(DIM));
@@ -612,12 +630,15 @@ impl Window {
         ui.add_space(4.0);
         if self.busy.is_some() {
             self.progress(ui);
+        } else if self.others.is_some() {
+            self.ask_about_others(ui);
         } else if self.kind == Kind::Music {
             if let Some(playlist) = playlist {
                 if go(ui, is_set_up, "Send to Headphones").clicked() {
                     let request = Request::SendMusic {
                         playlist,
                         length: Length::from_ms(u64::from(self.minutes) * MINUTE_MS),
+                        approved: Vec::new(),
                         cancel: CancelToken::new(),
                     };
                     self.ask(request, "Choosing songs");
@@ -650,12 +671,58 @@ impl Window {
                     book: book.id,
                     length: Length::from_ms(u64::from(self.minutes) * MINUTE_MS),
                     to_headphones,
+                    approved: Vec::new(),
                     cancel: CancelToken::new(),
                 };
                 self.ask(request, "Getting ready");
             }
         }
         self.show_message(ui);
+    }
+
+    /// Asks before deleting what Acidburn did not put on the headphones.
+    fn ask_about_others(&mut self, ui: &mut Ui) {
+        const SHOWN: usize = 4;
+        let Some(files) = &self.others else { return };
+        let bytes = files.iter().map(|file| file.bytes).sum();
+        let (mut delete, mut close) = (false, false);
+        Frame::new()
+            .fill(style::PANEL)
+            .corner_radius(8)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.colored_label(
+                    WARNING,
+                    format!(
+                        "On the headphones, but not from Acidburn: {}",
+                        files_of(files.len(), bytes)
+                    ),
+                );
+                for file in files.iter().take(SHOWN) {
+                    ui.add(egui::Label::new(small(&file.path)).truncate());
+                }
+                if files.len() > SHOWN {
+                    let all: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+                    ui.label(dim(format!("and {} more", files.len() - SHOWN)))
+                        .on_hover_text(all.join("\n"));
+                }
+                ui.label(dim(
+                    "Sending deletes this for good. Copy what you want to keep first.",
+                ));
+                ui.horizontal(|ui| {
+                    delete = ui.button("Delete and send").clicked();
+                    close = link(ui, "Cancel").clicked();
+                });
+            });
+        if delete {
+            let files = self.others.take().unwrap_or_default();
+            if let Some(request) = self.last.take() {
+                self.ask(request.with_approved(files), "Getting ready");
+            }
+        } else if close {
+            self.others = None;
+        }
     }
 
     fn stops_at(&self, book: &BookStatus) -> String {

@@ -257,20 +257,23 @@ fn loads_the_last_workout_onto_the_headphones() {
 
     let count = || std::fs::read_dir(&headphones).unwrap().count();
     run(&["next", "2m", "--split", "1m", "--end", "exact"]);
-    let text = run(&["load"]);
+    let text = fail(&["load"]);
+    assert!(text.contains("song.mp3") && text.contains("`acidburn load --delete-others`"));
+    assert!(headphones.join("song.mp3").is_file());
+    let text = run(&["load", "--delete-others"]);
     assert_eq!(text.matches("Loaded ").count(), 2);
+    assert!(text.contains("Removed 1 old file"), "{text}");
     assert!(text.contains("Dune: ready. Eject them"), "{text}");
-    // With the song and the hidden file.
-    assert_eq!(count(), 4);
+    // With the hidden file.
+    assert_eq!(count(), 3);
     run(&["next", "1m", "--end", "exact"]);
     let text = run(&["load", "dune"]);
     assert!(text.contains("Removed 2 old files"), "{text}");
-    assert_eq!(count(), 3);
-    assert!(headphones.join("song.mp3").is_file());
+    assert_eq!(count(), 2);
 
     run(&["clean", "--all"]);
     assert!(fail(&["load"]).contains("`acidburn undo`"));
-    assert_eq!(count(), 3);
+    assert_eq!(count(), 2);
     std::fs::rename(&headphones, dir.path().join("unplugged")).unwrap();
     run(&["next", "1m", "--end", "exact"]);
     assert!(fail(&["load"]).contains("the headphones were not found"));

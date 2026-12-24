@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use acidburn_core::{
     App, BookRef, CancelToken, CleanOptions, Ejected, Error, Length, Listing, Loaded, MusicListing,
-    Position, Settings,
+    OtherFile, Position, Settings,
 };
 
 /// How often to look whether the headphones are connected.
@@ -14,18 +14,21 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// Of the whole progress, when the workout is also copied. Copying is the slow part.
 const MAKING_SHARE: f64 = 0.35;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Request {
     /// Makes the next workout, and puts it on the headphones or only in the output folder.
     Start {
         book: i64,
         length: Length,
         to_headphones: bool,
+        /// Files that Acidburn did not put on the headphones, but can delete.
+        approved: Vec<OtherFile>,
         cancel: CancelToken,
     },
     /// Puts the last workout on the headphones once more.
     LoadAgain {
         book: i64,
+        approved: Vec<OtherFile>,
         cancel: CancelToken,
     },
     /// Puts shuffled songs on the headphones. Does not move the place in any book.
@@ -33,6 +36,7 @@ pub enum Request {
         /// Its path.
         playlist: String,
         length: Length,
+        approved: Vec<OtherFile>,
         cancel: CancelToken,
     },
     SetPosition {
@@ -54,6 +58,19 @@ pub enum Request {
         dry_run: bool,
     },
     Refresh,
+}
+
+impl Request {
+    /// The same again, but with these files deleted from the headphones.
+    pub fn with_approved(mut self, files: Vec<OtherFile>) -> Self {
+        if let Self::Start { approved, .. }
+        | Self::LoadAgain { approved, .. }
+        | Self::SendMusic { approved, .. } = &mut self
+        {
+            *approved = files;
+        }
+        self
+    }
 }
 
 /// What everything looks like now.
@@ -92,6 +109,9 @@ pub enum Outcome {
         files: usize,
         bytes: u64,
     },
+    /// Nothing was changed, because these files on the headphones are not from Acidburn.
+    /// The user has to approve that they are deleted.
+    OtherFiles(Vec<OtherFile>),
     /// The settings.
     Saved,
     Nothing,
@@ -180,27 +200,51 @@ fn measuring(send: &impl Fn(Event)) -> impl FnMut(&str) {
 }
 
 fn run(app: &mut App, request: Request, send: &impl Fn(Event)) -> Outcome {
+    // Asked before anything is made. Loading checks it again.
+    if let Request::Start {
+        to_headphones: true,
+        approved,
+        ..
+    }
+    | Request::LoadAgain { approved, .. }
+    | Request::SendMusic { approved, .. } = &request
+    {
+        match app.other_files() {
+            Ok(files) if files.iter().all(|file| approved.contains(file)) => {}
+            Ok(files) => return Outcome::OtherFiles(files),
+            Err(e) => return Outcome::Failed(explain(&e)),
+        }
+    }
     let result = match request {
         Request::Start {
             book,
             length,
             to_headphones: true,
+            approved,
             cancel,
-        } => send_next(app, book, length, &cancel, send),
+        } => send_next(app, book, length, &approved, &cancel, send),
         Request::Start {
             book,
             length,
             to_headphones: false,
             cancel,
+            ..
         } => make_next(app, book, length, &cancel, send),
-        Request::LoadAgain { book, cancel } => load(app, book, 0.0, &cancel, send)
+        Request::LoadAgain {
+            book,
+            approved,
+            cancel,
+        } => load(app, book, 0.0, &approved, &cancel, send)
             .map(|ending| format!("Ready. {ending}"))
             .map_err(|e| not_loaded(&e)),
         Request::SendMusic {
             playlist,
             length,
+            approved,
             cancel,
-        } => send_music(app, &playlist, length, &cancel, send).map_err(|e| not_loaded(&e)),
+        } => {
+            send_music(app, &playlist, length, &approved, &cancel, send).map_err(|e| not_loaded(&e))
+        }
         Request::SetPosition { book, position } => app
             .set_position(BookRef::Id(book), position, measuring(send))
             .map(|status| format!("Your place is now {}.", status.position))
@@ -261,17 +305,16 @@ fn send_next(
     app: &mut App,
     book: i64,
     length: Length,
+    approved: &[OtherFile],
     cancel: &CancelToken,
     send: &impl Fn(Event),
 ) -> Result<String, String> {
-    // Before making something that has nowhere to go.
-    app.find_headphones().map_err(|e| explain(&e))?;
     let (_, is_end) =
         export(app, book, length, MAKING_SHARE, cancel, send).map_err(|e| match e {
             Error::Cancelled => "Cancelled. Nothing changed.".to_owned(),
             e => explain(&e),
         })?;
-    let error = match load(app, book, MAKING_SHARE, cancel, send) {
+    let error = match load(app, book, MAKING_SHARE, approved, cancel, send) {
         Ok(ending) => return Ok(format!("Ready. {ending}{}", end_note(is_end))),
         Err(e) => e,
     };
@@ -299,10 +342,11 @@ fn send_music(
     app: &mut App,
     playlist: &str,
     length: Length,
+    approved: &[OtherFile],
     cancel: &CancelToken,
     send: &impl Fn(Event),
 ) -> Result<String, Error> {
-    let music = app.load_music(playlist, length, cancel, |done| {
+    let music = app.load_music(playlist, length, approved, cancel, |done| {
         send(Event::Progress {
             what: "Sending the music".into(),
             done: Some(done),
@@ -359,6 +403,7 @@ fn load(
     app: &mut App,
     book: i64,
     from: f64,
+    approved: &[OtherFile],
     cancel: &CancelToken,
     send: &impl Fn(Event),
 ) -> Result<String, Error> {
@@ -368,7 +413,7 @@ fn load(
             done: Some(from + done * (1.0 - from)),
         });
     };
-    let loaded = match app.load(BookRef::Id(book), cancel, copying) {
+    let loaded = match app.load(BookRef::Id(book), approved, cancel, copying) {
         Ok(loaded) => loaded,
         // The output folder is on them, so it is where it should be.
         Err(Error::AlreadyOnHeadphones) => return Ok(EJECT.into()),
@@ -515,6 +560,7 @@ mod tests {
                 book: self.book,
                 length: HALF_MINUTE,
                 to_headphones: true,
+                approved: Vec::new(),
                 cancel: cancel.clone(),
             };
             run(&mut self.app, request, &send)

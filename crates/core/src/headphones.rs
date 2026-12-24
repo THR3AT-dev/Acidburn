@@ -1,5 +1,8 @@
 //! Finding the headphones among the connected drives, and putting a workout on them.
 //!
+//! They are emptied first, except for what belongs to the headphones or the system. Files that
+//! Acidburn did not put there are only deleted if the user approved exactly those.
+//!
 //! Many simple players ignore file names and tags, and play files in the order of their
 //! directory entries. So files are written one at a time, in listening order, straight under
 //! their final names.
@@ -13,10 +16,23 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 use crate::cancel::CancelToken;
+use crate::library::natural_cmp;
 use crate::{Error, Result};
 
 /// Written to the headphones once, to know them by on any system and under any drive letter.
 const MARKER: &str = ".acidburn-headphones";
+/// Made by the headphones or by an operating system, in lower case. Hidden files are kept too.
+const SYSTEM: [&str; 9] = [
+    "system volume information",
+    "$recycle.bin",
+    "recycler",
+    "recycled",
+    "lost.dir",
+    "lost+found",
+    "autorun.inf",
+    "desktop.ini",
+    "thumbs.db",
+];
 const BLOCK: usize = 256 * 1024;
 
 /// The headphones that were set up.
@@ -34,8 +50,25 @@ pub struct Loaded {
     pub folder: PathBuf,
     /// The new files, in listening order.
     pub files: Vec<PathBuf>,
-    /// How many files of earlier workouts were removed.
+    /// How many files were removed: those of earlier workouts, and approved other ones.
     pub removed: usize,
+}
+
+/// A file on the headphones that Acidburn did not put there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherFile {
+    /// Relative to the folder of the headphones, with `/` on every system.
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// What to do with files that Acidburn did not put there.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Others<'a> {
+    /// Full paths of folders that must stay, such as the library.
+    pub keep: &'a [PathBuf],
+    /// These can be deleted. Any others stop the loading.
+    pub approved: &'a [OtherFile],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +83,7 @@ pub enum Ejected {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Marker {
     id: String,
-    /// The names of the files that Acidburn put there. Only these are ever deleted.
+    /// The names of the files that Acidburn put there. Only these are deleted without asking.
     loaded: Vec<String>,
 }
 
@@ -180,8 +213,82 @@ fn unescape(text: &str) -> String {
         .replace("\\134", "\\")
 }
 
-/// Replaces the files loaded earlier with `sources`, in that order. Other files are left
-/// alone. Nothing is deleted until all of `sources` are known to be there.
+/// The files that would have to be approved before loading, in all folders.
+pub fn other_files(folder: &Path, keep: &[PathBuf]) -> Result<Vec<OtherFile>> {
+    let marker = Marker::read(folder)?.ok_or(Error::HeadphonesNotFound)?;
+    let ours: HashSet<String> = marker.loaded.iter().map(|n| n.to_lowercase()).collect();
+    let root = fs::canonicalize(folder).map_err(Error::io(folder))?;
+    let mut found = Vec::new();
+    if !keep.iter().any(|keep| root.starts_with(keep)) {
+        find_others(&root, "", &ours, keep, &mut found)?;
+    }
+    found.sort_by(|a, b| natural_cmp(&a.path, &b.path));
+    Ok(found)
+}
+
+/// `inside` is the path of `dir` on the headphones, empty or ending with `/`.
+fn find_others(
+    dir: &Path,
+    inside: &str,
+    ours: &HashSet<String>,
+    keep: &[PathBuf],
+    found: &mut Vec<OtherFile>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir).map_err(Error::io(dir))? {
+        let entry = entry.map_err(Error::io(dir))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Does not follow links, which are left alone.
+        let metadata = entry.metadata().map_err(Error::io(&path))?;
+        if is_system(&name) || keep.contains(&path) {
+            continue;
+        }
+        let relative = format!("{inside}{name}");
+        if metadata.is_dir() {
+            find_others(&path, &format!("{relative}/"), ours, keep, found)?;
+        } else if metadata.is_file() && !(inside.is_empty() && ours.contains(&name.to_lowercase()))
+        {
+            found.push(OtherFile {
+                path: relative,
+                bytes: metadata.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_system(name: &str) -> bool {
+    let name = name.to_lowercase();
+    // Windows puts repaired files in `FOUND.000` and so on.
+    name.starts_with('.') || name.starts_with("found.0") || SYSTEM.contains(&&*name)
+}
+
+/// Fails if there is a file that was not approved. Returns those there are.
+pub fn check_others(folder: &Path, others: Others<'_>) -> Result<Vec<OtherFile>> {
+    let found = other_files(folder, others.keep)?;
+    if found.iter().all(|file| others.approved.contains(file)) {
+        Ok(found)
+    } else {
+        Err(Error::OtherFiles(found))
+    }
+}
+
+/// Deletes an approved file, and the folders that are empty then.
+fn delete_other(folder: &Path, file: &OtherFile) -> Result<bool> {
+    let deleted = delete(&folder.join(&file.path))?;
+    let mut inside = Path::new(&file.path).parent();
+    while let Some(dir) = inside.filter(|dir| !dir.as_os_str().is_empty()) {
+        // Fails if there is still something in it.
+        if fs::remove_dir(folder.join(dir)).is_err() {
+            break;
+        }
+        inside = dir.parent();
+    }
+    Ok(deleted)
+}
+
+/// Empties the headphones and puts `sources` on them, in that order. What is not deleted is
+/// explained at [`Others`] and [`other_files`]. Nothing is deleted until all of `sources` are known to be there.
 /// `progress` receives the fraction done, from 0 to 1.
 ///
 /// If `cancel` is used while copying, the earlier files are gone too.
@@ -190,6 +297,7 @@ fn unescape(text: &str) -> String {
 pub fn load(
     folder: &Path,
     sources: &[PathBuf],
+    others: Others<'_>,
     cancel: &CancelToken,
     progress: impl FnMut(f64),
 ) -> Result<(Vec<PathBuf>, usize)> {
@@ -198,7 +306,7 @@ pub fn load(
         name.unwrap_or_default().to_owned()
     };
     let names = sources.iter().map(name).collect();
-    load_as(folder, sources, names, cancel, progress)
+    load_as(folder, sources, names, others, cancel, progress)
 }
 
 /// Like [`load`], but the files get these names. All must have the same length: players go by
@@ -207,6 +315,7 @@ pub fn load_as(
     folder: &Path,
     sources: &[PathBuf],
     names: Vec<String>,
+    others: Others<'_>,
     cancel: &CancelToken,
     mut progress: impl FnMut(f64),
 ) -> Result<(Vec<PathBuf>, usize)> {
@@ -227,13 +336,15 @@ pub fn load_as(
 
     // Case is ignored, as it is on FAT.
     let mut ours: HashSet<String> = marker.loaded.iter().map(|n| n.to_lowercase()).collect();
-    for (source, name) in sources.iter().zip(&names) {
+    let others = check_others(folder, others)?;
+    let goes_away = |name: &str| {
+        let name = name.to_lowercase();
+        ours.contains(&name) || others.iter().any(|file| file.path.to_lowercase() == name)
+    };
+    for name in &names {
         let target = folder.join(name);
-        if ours.contains(&name.to_lowercase()) || fs::symlink_metadata(&target).is_err() {
-            continue;
-        }
-        // Replacing an exact copy, such as one that was dragged there, loses nothing.
-        if !target.is_file() || !same_content(source, &target, cancel, |_| ())? {
+        // Such as a folder with this name.
+        if !goes_away(name) && fs::symlink_metadata(&target).is_ok() {
             return Err(Error::NameTaken(target));
         }
     }
@@ -252,6 +363,9 @@ pub fn load_as(
     marker.write(folder)?;
     let old: HashSet<String> = old.iter().map(|name| name.to_lowercase()).collect();
     let mut removed = 0;
+    for file in &others {
+        removed += usize::from(delete_other(folder, file)?);
+    }
     for name in &marker.loaded {
         if delete(&folder.join(name))? && old.contains(&name.to_lowercase()) {
             removed += 1;
@@ -432,7 +546,24 @@ mod tests {
         }
 
         fn load(&self, sources: &[PathBuf]) -> Result<(Vec<PathBuf>, usize)> {
-            load(&self.folder, sources, &CancelToken::new(), |_| ())
+            self.load_over(sources, &[])
+        }
+
+        /// Deletes these other files.
+        fn load_over(
+            &self,
+            sources: &[PathBuf],
+            approved: &[OtherFile],
+        ) -> Result<(Vec<PathBuf>, usize)> {
+            let others = Others {
+                keep: &[],
+                approved,
+            };
+            load(&self.folder, sources, others, &CancelToken::new(), |_| ())
+        }
+
+        fn others(&self) -> Vec<OtherFile> {
+            other_files(&self.folder, &[]).unwrap()
         }
 
         fn names(&self) -> Vec<String> {
@@ -447,44 +578,46 @@ mod tests {
     }
 
     #[test]
-    fn replaces_only_what_it_loaded() {
+    fn replaces_what_it_loaded() {
         let setup = Setup::new();
-        fs::write(setup.folder.join("song.mp3"), "mine").unwrap();
         let first = setup.sources(&[("a 1.mp3", "one"), ("a 2.mp3", "two")]);
         assert_eq!(setup.load(&first).unwrap().1, 0);
-        assert_eq!(setup.names(), ["a 1.mp3", "a 2.mp3", "song.mp3"]);
+        assert_eq!(setup.names(), ["a 1.mp3", "a 2.mp3"]);
         let second = setup.sources(&[("b.mp3", "three")]);
         let mut last = 0.0;
         let cancel = CancelToken::new();
-        let (files, removed) = load(&setup.folder, &second, &cancel, |done| last = done).unwrap();
+        let others = Others::default();
+        let (files, removed) =
+            load(&setup.folder, &second, others, &cancel, |done| last = done).unwrap();
         assert_eq!((files, removed), (vec![setup.folder.join("b.mp3")], 2));
         assert_eq!(last, 1.0);
-        assert_eq!(setup.names(), ["b.mp3", "song.mp3"]);
+        assert_eq!(setup.names(), ["b.mp3"]);
         assert_eq!(fs::read(setup.folder.join("b.mp3")).unwrap(), b"three");
         // The same workout again.
         assert_eq!(setup.load(&second).unwrap().1, 1);
-        assert_eq!(setup.names(), ["b.mp3", "song.mp3"]);
+        assert_eq!(setup.names(), ["b.mp3"]);
     }
 
     #[test]
     fn a_cancelled_load_leaves_no_half_workout() {
         let setup = Setup::new();
-        fs::write(setup.folder.join("song.mp3"), "mine").unwrap();
         setup.load(&setup.sources(&[("a.mp3", "one")])).unwrap();
         let next = setup.sources(&[("b 1.mp3", "two"), ("b 2.mp3", "three")]);
         // Before anything was copied, nothing changes.
         let cancel = CancelToken::new();
         cancel.cancel();
-        let result = load(&setup.folder, &next, &cancel, |_| ());
+        let result = load(&setup.folder, &next, Others::default(), &cancel, |_| ());
         assert!(matches!(result, Err(Error::Cancelled)));
-        assert_eq!(setup.names(), ["a.mp3", "song.mp3"]);
+        assert_eq!(setup.names(), ["a.mp3"]);
         // Halfway, after the first file.
         let cancel = CancelToken::new();
-        let result = load(&setup.folder, &next, &cancel, |_| cancel.cancel());
+        let result = load(&setup.folder, &next, Others::default(), &cancel, |_| {
+            cancel.cancel();
+        });
         assert!(matches!(result, Err(Error::Cancelled)));
-        assert_eq!(setup.names(), ["song.mp3"]);
+        assert_eq!(setup.names(), [] as [&str; 0]);
         setup.load(&next).unwrap();
-        assert_eq!(setup.names(), ["b 1.mp3", "b 2.mp3", "song.mp3"]);
+        assert_eq!(setup.names(), ["b 1.mp3", "b 2.mp3"]);
     }
 
     #[test]
@@ -498,19 +631,54 @@ mod tests {
     }
 
     #[test]
-    fn never_overwrites_a_different_file() {
+    fn other_files_are_only_deleted_if_they_were_approved() {
         let setup = Setup::new();
         setup.load(&setup.sources(&[("a.mp3", "one")])).unwrap();
-        let taken = setup.folder.join("b.mp3");
-        fs::write(&taken, "own").unwrap();
+        let write = |name: &str| {
+            let path = setup.folder.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "mine").unwrap();
+        };
+        for name in ["b.mp3", "Rock/Live/song.mp3", "notes.txt"] {
+            write(name);
+        }
+        for name in [
+            "System Volume Information/WPSettings.dat",
+            ".hidden/x.mp3",
+            "FOUND.000/x.chk",
+        ] {
+            write(name);
+        }
         let sources = setup.sources(&[("b.mp3", "two")]);
-        assert!(matches!(setup.load(&sources), Err(Error::NameTaken(_))));
-        assert_eq!(setup.names(), ["a.mp3", "b.mp3"]);
-        assert_eq!(fs::read(&taken).unwrap(), b"own");
-        // An exact copy may be replaced, and is not counted as an earlier workout.
-        fs::write(&taken, "two").unwrap();
-        assert_eq!(setup.load(&sources).unwrap().1, 1);
-        assert_eq!(setup.names(), ["b.mp3"]);
+        let Err(Error::OtherFiles(found)) = setup.load(&sources) else {
+            panic!("it should ask first");
+        };
+        let paths: Vec<_> = found.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["b.mp3", "notes.txt", "Rock/Live/song.mp3"]);
+        // One that was not in the question.
+        let result = setup.load_over(&sources, &found[..2]);
+        assert!(matches!(result, Err(Error::OtherFiles(_))));
+        assert_eq!(fs::read(setup.folder.join("b.mp3")).unwrap(), b"mine");
+        assert!(setup.names().contains(&"a.mp3".to_owned()));
+
+        assert_eq!(setup.load_over(&sources, &found).unwrap().1, 1 + 3);
+        let left = [".hidden", "FOUND.000", "System Volume Information", "b.mp3"];
+        assert_eq!(setup.names(), left);
+        assert_eq!(fs::read(setup.folder.join("b.mp3")).unwrap(), b"two");
+        assert!(setup.others().is_empty());
+    }
+
+    #[test]
+    fn other_folders_of_acidburn_are_never_emptied() {
+        let setup = Setup::new();
+        let books = setup.folder.join("Books");
+        fs::create_dir(&books).unwrap();
+        fs::write(books.join("Dune.mp3"), "book").unwrap();
+        assert_eq!(setup.others().len(), 1);
+        for keep in [&books, &setup.folder] {
+            let keep = [fs::canonicalize(keep).unwrap()];
+            assert!(other_files(&setup.folder, &keep).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -533,9 +701,11 @@ mod tests {
         let loaded = ["../mine.mp3", "..\\mine.mp3", "notes.txt", "folder.mp3"];
         let text = json!({ "id": "abc", "loaded": loaded }).to_string();
         fs::write(setup.folder.join(MARKER), text).unwrap();
-        setup.load(&setup.sources(&[("a.mp3", "one")])).unwrap();
+        let sources = setup.sources(&[("a.mp3", "one")]);
+        assert!(matches!(setup.load(&sources), Err(Error::OtherFiles(_))));
+        setup.load_over(&sources, &setup.others()).unwrap();
         assert!(outside.is_file());
-        assert_eq!(setup.names(), ["a.mp3", "folder.mp3", "notes.txt"]);
+        assert_eq!(setup.names(), ["a.mp3", "folder.mp3"]);
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub use app::{App, BookRef, BookStatus, Exported, Listing, MissingBook};
 pub use cancel::CancelToken;
 pub use cleaner::{CleanOptions, Cleaned, CleanedFile};
 pub use error::{DatabaseError, Error, Result};
-pub use headphones::{Ejected, Headphones, Loaded};
+pub use headphones::{Ejected, Headphones, Loaded, OtherFile};
 pub use music::{LoadedMusic, MusicListing, Playlist};
 pub use options::{Ending, ExportOptions, Speed};
 pub use state::{Chunk, Settings};

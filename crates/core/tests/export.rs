@@ -5,7 +5,7 @@ use std::process::Command;
 
 use acidburn_core::{
     App, BookRef, CancelToken, CleanOptions, Cleaned, Ending, Error, ExportOptions, Exported,
-    Length, MissingBook, Position, Settings, Speed,
+    Length, MissingBook, OtherFile, Position, Settings, Speed,
 };
 use tempfile::TempDir;
 
@@ -1469,7 +1469,17 @@ fn music_fills_the_workout_and_one_song_more() {
     let mut load = |playlist: &str, seconds| {
         let length = Length::from_secs(seconds);
         let cancel = CancelToken::new();
-        setup.app.load_music(playlist, length, &cancel, |_| ())
+        let mine = OtherFile {
+            path: "mine.mp3".into(),
+            bytes: 4,
+        };
+        if dir.join("headphones/mine.mp3").exists() {
+            let refused = setup.app.load_music(playlist, length, &[], &cancel, |_| ());
+            assert!(matches!(refused, Err(Error::OtherFiles(files)) if files == [mine.clone()]));
+        }
+        setup
+            .app
+            .load_music(playlist, length, &[mine], &cancel, |_| ())
     };
     let on_headphones = || {
         let files = std::fs::read_dir(dir.join("headphones")).unwrap();
@@ -1483,7 +1493,7 @@ fn music_fills_the_workout_and_one_song_more() {
     assert_eq!(run.loaded.files.len(), 4);
     assert!(run.loaded.files[0].ends_with("Run - 01 of 04.mp3"));
     assert!(!run.is_short && run.length > Length::from_secs(39));
-    assert_eq!(on_headphones(), 4 + 1);
+    assert_eq!(on_headphones(), 4);
 
     let slow = load("Slow", 60).unwrap();
     assert!(slow.is_short);
@@ -1493,9 +1503,9 @@ fn music_fills_the_workout_and_one_song_more() {
         assert_eq!(&std::fs::read(file).unwrap()[..3], b"ID3");
         assert!(decode(file).len() > 9 * RATE);
     }
-    assert_eq!(on_headphones(), 2 + 1);
+    assert_eq!(on_headphones(), 2);
     assert!(matches!(load("Gone", 60), Err(Error::PlaylistMissing)));
-    assert_eq!(on_headphones(), 2 + 1);
+    assert_eq!(on_headphones(), 2);
 
     // The converted song was only needed for copying, and the book did not move.
     assert_eq!(

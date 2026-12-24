@@ -8,7 +8,7 @@ use crate::cancel::CancelToken;
 use crate::cleaner::{self, CleanOptions, Cleaned};
 use crate::exporter::{self, Export};
 use crate::ffmpeg::Tools;
-use crate::headphones::{self, Ejected, Headphones, Loaded};
+use crate::headphones::{self, Ejected, Headphones, Loaded, OtherFile, Others};
 use crate::library::{self, FoundBook, FoundFile};
 use crate::music::{self, LoadedMusic, MusicListing};
 use crate::options::ExportOptions;
@@ -480,14 +480,37 @@ impl App {
         Ok(folder)
     }
 
-    /// Puts the last chunk of a book on the headphones, instead of what was loaded before.
-    /// Files that Acidburn did not load are left alone. `progress` receives the fraction
+    /// Looks for the headphones, and for files on them that Acidburn did not put there. Those of
+    /// the system and hidden ones do not count. [`Self::load`] and [`Self::load_music`] only
+    /// delete them if they are `approved`.
+    pub fn other_files(&mut self) -> Result<Vec<OtherFile>> {
+        let folder = self.find_headphones()?;
+        headphones::other_files(&folder, &self.kept_folders()?)
+    }
+
+    /// Folders that are never emptied, even if they are on the headphones.
+    fn kept_folders(&self) -> Result<Vec<PathBuf>> {
+        let settings = self.store.settings()?;
+        Ok([
+            settings.library_dir,
+            settings.output_dir,
+            settings.music_dir,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect())
+    }
+
+    /// Empties the headphones and puts the last chunk of a book on them. If there are other
+    /// files than those in `approved`, this fails with [`Error::OtherFiles`]. `progress` receives the fraction
     /// done, from 0 to 1.
     ///
     /// Once the copying has started, `cancel` leaves the headphones without a workout.
     pub fn load<'a>(
         &mut self,
         book: impl Into<BookRef<'a>>,
+        approved: &[OtherFile],
         cancel: &CancelToken,
         progress: impl FnMut(f64),
     ) -> Result<Loaded> {
@@ -500,7 +523,9 @@ impl App {
             .last_chunk(book.id)?
             .ok_or_else(|| Error::NoChunks(title.clone()))?;
         let folder = self.find_headphones()?;
-        let (files, removed) = headphones::load(&folder, &chunk.files, cancel, progress)?;
+        let keep = &self.kept_folders()?;
+        let others = Others { keep, approved };
+        let (files, removed) = headphones::load(&folder, &chunk.files, others, cancel, progress)?;
         Ok(Loaded {
             title,
             folder,
@@ -520,8 +545,8 @@ impl App {
         music::playlists(&root, &others)
     }
 
-    /// Puts shuffled songs on the headphones instead of what was loaded before: enough for
-    /// `length`, and one more. No place in any book moves. `playlist` is its path.
+    /// Empties the headphones and puts shuffled songs on them: enough for `length`, and one
+    /// more. `approved` is explained at [`Self::load`]. No place in any book moves. `playlist` is its path.
     /// `progress` receives the fraction done, from 0 to 1.
     ///
     /// Once the copying has started, `cancel` leaves the headphones without a workout.
@@ -529,11 +554,15 @@ impl App {
         &mut self,
         playlist: &str,
         length: Length,
+        approved: &[OtherFile],
         cancel: &CancelToken,
         mut progress: impl FnMut(f64),
     ) -> Result<LoadedMusic> {
         // Before preparing something that has nowhere to go.
         let folder = self.find_headphones()?;
+        let keep = &self.kept_folders()?;
+        let others = Others { keep, approved };
+        headphones::check_others(&folder, others)?;
         let settings = self.store.settings()?;
         let root = settings.music_dir.ok_or(Error::NotConfigured("music"))?;
         let mut playlist = self
@@ -563,8 +592,8 @@ impl App {
         let names = music::file_names(&playlist.title, converted.songs.len());
         let copying = |done| progress(converting + done * (1.0 - converting));
         let (files, removed) =
-            headphones::load_as(&folder, &converted.songs, names, cancel, copying).map_err(
-                |e| match e {
+            headphones::load_as(&folder, &converted.songs, names, others, cancel, copying)
+                .map_err(|e| match e {
                     Error::ExportGone(song) => Error::SongGone(song),
                     Error::AlreadyOnHeadphones => Error::InvalidSetting(
                         "this music is already on the headphones. Choose a music folder on \
@@ -572,8 +601,7 @@ impl App {
                             .into(),
                     ),
                     e => e,
-                },
-            )?;
+                })?;
         Ok(LoadedMusic {
             loaded: Loaded {
                 title: playlist.title,

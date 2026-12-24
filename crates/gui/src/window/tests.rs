@@ -228,8 +228,18 @@ fn music_goes_on_the_headphones_and_the_book_stays_where_it_is() {
     let sent = songs(dir.path());
     assert!((4..files.len()).contains(&sent), "{sent}");
 
+    // Something else that was put there by hand.
+    let own = dir.path().join("headphones/My own.mp3");
+    std::fs::write(&own, "mine").unwrap();
     click(&mut harness, "Leg day");
     click(&mut harness, "Send to Headphones");
+    screenshot(&mut harness, "others");
+    click(&mut harness, "Cancel");
+    assert_eq!(songs(dir.path()), sent + 1);
+    click(&mut harness, "Send to Headphones");
+    assert!(own.is_file());
+    click(&mut harness, "Delete and send");
+    assert!(!own.exists());
     let message = &harness.state().message.as_ref().unwrap().text;
     assert!(message.contains("the whole playlist"), "{message}");
     assert_eq!(songs(dir.path()), 1);
