@@ -278,40 +278,129 @@ fn handles_missing_headers_mixed_formats_and_awkward_names() {
     assert_eq!(exported.chunk.end.as_ms(), 55_000);
 }
 
+/// Asserts that `next` refuses to export because the files changed.
+fn assert_needs_checking(setup: &mut Setup, book: &str, position_ms: u64) {
+    match setup.next(book, 3_000) {
+        Err(Error::FilesChanged { position, .. }) => assert_eq!(position.as_ms(), position_ms),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
-fn stops_once_when_the_files_change() {
+fn stops_until_the_place_is_confirmed_when_the_files_change() {
     let library = tempfile::tempdir().unwrap();
-    let book = library.path().join("Book");
-    std::fs::create_dir(&book).unwrap();
-    let make = |name: &str| {
-        ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=d=10",
-            book.join(name).to_str().unwrap(),
-        ]);
-    };
-    make("2.mp3");
+    make_tone(library.path(), "Book/2.mp3", 10, &[]);
     let mut setup = Setup::new(library.path());
     setup.next("book", 3_000).unwrap();
-    make("1.mp3");
-    assert!(matches!(
-        setup.next("book", 3_000),
-        Err(Error::FilesChanged { .. })
-    ));
-    assert_eq!(
-        setup.next("book", 3_000).unwrap().chunk.start.as_ms(),
-        3_000
-    );
+    assert!(!setup.app.list(|_| ()).unwrap().books[0].files_changed);
+    make_tone(library.path(), "Book/1.mp3", 10, &[]);
+
+    // It does not matter that `list` sees the change first, or how often anything runs.
+    for _ in 0..2 {
+        assert!(setup.app.list(|_| ()).unwrap().books[0].files_changed);
+        assert_needs_checking(&mut setup, "book", 3_000);
+        assert_needs_checking(&mut setup, "book", 3_000);
+    }
+    setup.app = App::open(Some(setup.dir.path().join("data"))).unwrap();
+    assert_needs_checking(&mut setup, "book", 3_000);
+    assert!(setup.app.list(|_| ()).unwrap().books[0].files_changed);
+
+    // A place that is refused confirms nothing.
+    let past_end = Position::from_ms(MINUTE);
+    assert!(setup.app.set_position("book", past_end, |_| ()).is_err());
+    assert_needs_checking(&mut setup, "book", 3_000);
+
+    // The same place confirms it.
+    let same = Position::from_ms(3_000);
+    let status = setup.app.set_position("book", same, |_| ()).unwrap();
+    assert!(!status.files_changed);
+    assert!(!setup.app.list(|_| ()).unwrap().books[0].files_changed);
+    let chunk = setup.next("book", 3_000).unwrap().chunk;
+    assert_eq!(chunk.start.as_ms(), 3_000);
+
+    // So does another place, even if `set` is the first to see the change.
+    make_tone(library.path(), "Book/3.mp3", 10, &[]);
+    assert_needs_checking(&mut setup, "book", 6_000);
+    make_tone(library.path(), "Book/4.mp3", 10, &[]);
+    let other = Position::from_ms(13_000);
+    setup.app.set_position("book", other, |_| ()).unwrap();
+    let chunk = setup.next("book", 3_000).unwrap().chunk;
+    assert_eq!(chunk.start.as_ms(), 13_000);
 
     // A book that disappears keeps its place.
-    std::fs::rename(&book, library.path().join(".gone")).unwrap();
+    std::fs::rename(library.path().join("Book"), library.path().join(".gone")).unwrap();
     let listing = setup.app.list(|_| ()).unwrap();
     assert_eq!(
         listing.missing,
-        [("Book".to_owned(), Position::from_ms(6_000))]
+        [("Book".to_owned(), Position::from_ms(16_000))]
     );
+}
+
+/// They go to a place in the old files, which says nothing about the new ones.
+#[test]
+fn undo_and_listened_do_not_confirm_the_place() {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "Book/2.mp3", 10, &[]);
+    let mut setup = Setup::new(library.path());
+    setup.next("book", 3_000).unwrap();
+    setup.next("book", 3_000).unwrap();
+    make_tone(library.path(), "Book/1.mp3", 10, &[]);
+    assert_needs_checking(&mut setup, "book", 6_000);
+
+    let heard = Length::from_ms(1_000);
+    setup.app.listened("book", heard).unwrap();
+    assert_needs_checking(&mut setup, "book", 4_000);
+    setup.app.undo("book").unwrap();
+    assert_needs_checking(&mut setup, "book", 3_000);
+    // The start is the start in any files, so there is nothing left to check.
+    setup.app.undo("book").unwrap();
+    assert!(!setup.app.list(|_| ()).unwrap().books[0].files_changed);
+    assert_eq!(setup.next("book", 3_000).unwrap().chunk.end.as_ms(), 3_000);
+    assert_eq!(setup.next("book", 3_000).unwrap().chunk.end.as_ms(), 6_000);
+}
+
+#[test]
+fn changes_that_cannot_move_the_place_need_no_checking() {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "Book/2.mp3", 10, &[]);
+    let mut setup = Setup::new(library.path());
+
+    // At the start there is no place to lose.
+    assert_eq!(setup.position("Book"), 0);
+    make_tone(library.path(), "Book/1.mp3", 10, &[]);
+    assert!(!setup.app.list(|_| ()).unwrap().books[0].files_changed);
+    setup.next("book", 3_000).unwrap();
+
+    // A new date alone.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(library.path().join("Book/1.mp3"))
+        .unwrap();
+    let old_date = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    file.set_modified(old_date).unwrap();
+    drop(file);
+    let mut measured = 0;
+    let listing = setup.app.list(|_| measured += 1).unwrap();
+    assert_eq!(measured, 1, "the new date should be noticed");
+    assert!(!listing.books[0].files_changed);
+    setup.next("book", 3_000).unwrap();
+
+    // A new name.
+    let rename = |from: &str, to: &str| {
+        std::fs::rename(library.path().join(from), library.path().join(to)).unwrap();
+    };
+    rename("Book", "Renamed");
+    let book = setup.app.list(|_| ()).unwrap().books.remove(0);
+    assert!(book.moved && !book.files_changed);
+    setup.next("renamed", 3_000).unwrap();
+
+    // But moving a book does not confirm its place either.
+    make_tone(library.path(), "Renamed/3.mp3", 10, &[]);
+    assert_needs_checking(&mut setup, "renamed", 9_000);
+    rename("Renamed", "Again");
+    let book = setup.app.list(|_| ()).unwrap().books.remove(0);
+    assert!(book.moved && book.files_changed);
+    assert_needs_checking(&mut setup, "again", 9_000);
 }
 
 /// Some M4B files have many tiny holes in them. They must not add up.

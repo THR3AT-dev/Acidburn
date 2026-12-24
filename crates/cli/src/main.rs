@@ -33,7 +33,7 @@ enum Command {
         #[arg(long)]
         files: bool,
     },
-    /// Set your place in a book
+    /// Set your place in a book, or confirm it after the files changed
     Set {
         /// Any part of the title or of its path in the library
         book: String,
@@ -186,8 +186,11 @@ fn run(command: Command) -> Result<()> {
                 if book.moved {
                     println!("    found in a new place, so your position moved with it");
                 }
-                if book.files_changed && book.position > Position::START {
-                    println!("    WARNING: its files changed, so check that your place is right");
+                if book.files_changed {
+                    println!(
+                        "    WARNING: its files changed, so your place may be wrong. \
+                         Confirm or correct it with `acidburn set`"
+                    );
                 }
                 if files {
                     for (number, file) in book.files.iter().enumerate() {

@@ -29,7 +29,8 @@ pub struct BookStatus {
     pub total: Length,
     /// File names, in listening order.
     pub files: Vec<String>,
-    /// The files changed since last time, so the position may be off.
+    /// The files changed, so the position may be off. Stays true until the position is
+    /// confirmed with [`App::set_position`], and until then nothing can be exported.
     pub files_changed: bool,
     /// The book was found in a new place, and its position moved with it.
     pub moved: bool,
@@ -71,7 +72,6 @@ struct Synced {
     /// Its title may not be unique: see [`App::titles`].
     book: Book,
     files: Vec<BookFile>,
-    changed: bool,
     moved: bool,
 }
 
@@ -162,7 +162,7 @@ impl App {
                 title: titles[&synced.book.path].clone(),
                 position: synced.book.position,
                 files: synced.files.into_iter().map(|file| file.path).collect(),
-                files_changed: synced.changed,
+                files_changed: synced.book.files_changed,
                 moved: synced.moved,
             })
             .collect();
@@ -180,6 +180,7 @@ impl App {
         Ok(listing)
     }
 
+    /// Sets the place in a book. This also confirms it, if the book's files had changed.
     pub fn set_position(
         &mut self,
         query: &str,
@@ -194,7 +195,7 @@ impl App {
                 length: total,
             });
         }
-        self.store.set_position(synced.book.id, position)?;
+        self.store.confirm_position(synced.book.id, position)?;
         Ok(BookStatus {
             id: synced.book.id,
             title,
@@ -225,7 +226,7 @@ impl App {
             .ok_or(Error::NotConfigured("output"))?;
         let (root, title, synced) = self.find(query, measuring)?;
         let position = synced.book.position;
-        if synced.changed && position > Position::START {
+        if synced.book.files_changed {
             return Err(Error::FilesChanged { title, position });
         }
 
@@ -286,7 +287,8 @@ impl App {
     }
 
     /// Records that only the first `heard` of the last chunk was heard, in listening time.
-    /// Returns the title and the new position.
+    /// Returns the title and the new position. If the book needed checking, it still does,
+    /// because the chunk was made from the old files.
     pub fn listened(&mut self, query: &str, heard: Length) -> Result<(String, Position)> {
         let (title, book) = self.find_saved(query)?;
         let chunk = self
@@ -298,11 +300,12 @@ impl App {
             return Err(Error::LongerThanChunk(length));
         }
         let position = (chunk.start + chunk.speed.book_time(heard)).min(chunk.end);
-        self.store.set_position(book.id, position)?;
+        self.store.correct_position(book.id, position)?;
         Ok((title, position))
     }
 
-    /// Goes back to before the last chunk. Its MP3 is left alone.
+    /// Goes back to before the last chunk. Its MP3 is left alone. If the book needed
+    /// checking, it still does, unless this is the start.
     pub fn undo(&mut self, query: &str) -> Result<(String, Chunk)> {
         let (title, book) = self.find_saved(query)?;
         match self.store.undo(book.id)? {
@@ -467,7 +470,7 @@ impl App {
         gone: &[Book],
         measuring: impl FnOnce(),
     ) -> Result<Synced> {
-        let book = self.store.book(&found.path, &found.title)?;
+        let mut book = self.store.book(&found.path, &found.title)?;
         let stored = self.store.files(book.id)?;
         let known: HashMap<&str, &BookFile> = stored
             .iter()
@@ -484,7 +487,7 @@ impl App {
             current.push((file, size_bytes, modified_ms, duration));
         }
         if current.len() == stored.len() && current.iter().all(|file| file.3.is_some()) {
-            return self.finish_sync(book, stored, false, gone);
+            return self.finish_sync(book, stored, gone);
         }
 
         measuring();
@@ -510,8 +513,11 @@ impl App {
             files.iter().map(|f| (f.path.clone(), f.duration)).collect()
         };
         let changed = !stored.is_empty() && layout(&stored) != layout(&files);
-        self.store.replace_files(book.id, &files)?;
-        self.finish_sync(book, files, changed, gone)
+        self.store.replace_files(book.id, &files, changed)?;
+        if changed {
+            book = self.store.book(&found.path, &found.title)?;
+        }
+        self.finish_sync(book, files, gone)
     }
 
     /// If this is a missing book in a new place, continues its history here.
@@ -519,7 +525,6 @@ impl App {
         &mut self,
         mut book: Book,
         files: Vec<BookFile>,
-        changed: bool,
         gone: &[Book],
     ) -> Result<Synced> {
         let mut moved = false;
@@ -541,18 +546,15 @@ impl App {
                     id: old.id,
                     position: old.position,
                     has_chunk: old.has_chunk,
+                    files_changed: old.files_changed,
                     ..book
                 };
-                self.store.replace_files(book.id, &files)?;
+                // The same audio in a new place does not move the saved place.
+                self.store.replace_files(book.id, &files, false)?;
                 moved = true;
             }
         }
-        Ok(Synced {
-            book,
-            files,
-            changed,
-            moved,
-        })
+        Ok(Synced { book, files, moved })
     }
 }
 

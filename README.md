@@ -66,6 +66,8 @@ Any part of a title works, and so does any part of a book's path in the library,
 
 If you move or rename a book inside the library, your place moves with it.
 
+If a book's files change in another way, such as a file being added, your place may no longer be right. `list` then shows a warning, and `next` refuses to export that book until you confirm your place with `set`, using the same position or a corrected one. `undo` and `listened` do not confirm it, unless they take you back to the start.
+
 Exported files are named after the title. If another book already uses that name, a number is added, so books never overwrite each other's files.
 
 Your audiobooks are never changed. Copy-protected Audible files are not supported.

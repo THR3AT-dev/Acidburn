@@ -12,7 +12,7 @@ use crate::time::{Length, Position};
 use crate::{Error, Result, exporter};
 
 /// Each entry upgrades the database by one version. Never edit one that was released.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     // 1: first version
     "
 CREATE TABLE settings (
@@ -76,6 +76,11 @@ CREATE TABLE output_names (
   book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE
 );
 ",
+    // 5: remembers that a book's files changed until its place is confirmed
+    "
+ALTER TABLE books ADD COLUMN files_changed INTEGER NOT NULL DEFAULT 0
+  CHECK (files_changed IN (0, 1));
+",
 ];
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
@@ -97,6 +102,8 @@ pub struct Book {
     pub position: Position,
     /// Whether there is a chunk that can be undone.
     pub has_chunk: bool,
+    /// The files changed since the place was last confirmed, so it may be wrong.
+    pub files_changed: bool,
 }
 
 /// The album tag of a file, as it was when the file had this size and date.
@@ -362,7 +369,14 @@ impl Store {
         Ok(files)
     }
 
-    pub fn replace_files(&mut self, book_id: i64, files: &[BookFile]) -> Result<()> {
+    /// With `layout_changed`, a book past the start needs checking from now on. Both are
+    /// saved together, because the change cannot be seen again once the files are replaced.
+    pub fn replace_files(
+        &mut self,
+        book_id: i64,
+        files: &[BookFile],
+        layout_changed: bool,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM book_files WHERE book_id = ?1", [book_id])?;
         for (order, file) in files.iter().enumerate() {
@@ -378,16 +392,32 @@ impl Store {
                 ],
             )?;
         }
+        if layout_changed {
+            tx.execute(
+                "UPDATE books SET files_changed = 1 WHERE id = ?1 AND position_ms > 0",
+                [book_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    pub fn set_position(&mut self, book_id: i64, position: Position) -> Result<()> {
+    /// Saves a place that the user chose in the book as it is now, so it needs no checking.
+    pub fn confirm_position(&mut self, book_id: i64, position: Position) -> Result<()> {
         self.db.execute(
-            &format!("UPDATE books SET position_ms = ?2, updated_at = {NOW} WHERE id = ?1"),
+            &format!(
+                "UPDATE books SET position_ms = ?2, files_changed = 0, updated_at = {NOW}
+                 WHERE id = ?1"
+            ),
             params![book_id, position],
         )?;
         Ok(())
+    }
+
+    /// Saves a place worked out from an earlier chunk. If the book needs checking, it still
+    /// does, unless this is the start.
+    pub fn correct_position(&mut self, book_id: i64, position: Position) -> Result<()> {
+        correct_position(&self.db, book_id, position)
     }
 
     /// The most recent chunk that has not been undone.
@@ -449,10 +479,7 @@ impl Store {
             &format!("UPDATE chunks SET undone_at = {NOW} WHERE id = ?1"),
             [id],
         )?;
-        tx.execute(
-            &format!("UPDATE books SET position_ms = ?2, updated_at = {NOW} WHERE id = ?1"),
-            params![book_id, chunk.previous_position],
-        )?;
+        correct_position(&tx, book_id, chunk.previous_position)?;
         tx.commit()?;
         Ok(Some(chunk))
     }
@@ -518,7 +545,8 @@ impl FromSql for Length {
 }
 
 const SELECT_BOOK: &str = "SELECT id, title, path, position_ms, EXISTS (
-    SELECT 1 FROM chunks WHERE book_id = books.id AND undone_at IS NULL) FROM books";
+    SELECT 1 FROM chunks WHERE book_id = books.id AND undone_at IS NULL),
+    files_changed FROM books";
 
 fn read_book(row: &Row) -> rusqlite::Result<Book> {
     Ok(Book {
@@ -527,7 +555,20 @@ fn read_book(row: &Row) -> rusqlite::Result<Book> {
         path: row.get(2)?,
         position: row.get(3)?,
         has_chunk: row.get(4)?,
+        files_changed: row.get(5)?,
     })
+}
+
+fn correct_position(db: &Connection, book_id: i64, position: Position) -> Result<()> {
+    db.execute(
+        &format!(
+            "UPDATE books SET position_ms = ?2, files_changed = files_changed AND ?2 > 0,
+                              updated_at = {NOW}
+             WHERE id = ?1"
+        ),
+        params![book_id, position],
+    )?;
+    Ok(())
 }
 
 fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
@@ -587,7 +628,7 @@ mod tests {
             let one = store.book("one", "One").unwrap();
             let two = store.book("two", "Two").unwrap();
             store.record_chunk(one.id, &chunk(1, 0, 1_000)).unwrap();
-            store.set_position(two.id, ms(5_000)).unwrap();
+            store.confirm_position(two.id, ms(5_000)).unwrap();
         }
         let mut store = Store::open(&path).unwrap();
         assert_eq!(store.book("one", "One").unwrap().position, ms(1_000));
@@ -677,7 +718,7 @@ mod tests {
         drop(old);
 
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(version(&store.db).unwrap(), 4);
+        assert_eq!(version(&store.db).unwrap(), MIGRATIONS.len());
         let book = store.book("Book/CD1", "CD1").unwrap();
         assert_eq!(
             (book.id, book.position, book.has_chunk),
@@ -691,6 +732,62 @@ mod tests {
         assert_eq!(store.claim_output_name(7, "CD1").unwrap(), "CD1");
         let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
         assert_eq!(version(&backup).unwrap(), 3);
+    }
+
+    #[test]
+    fn upgrades_a_version_4_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acidburn.db");
+        let old = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..4] {
+            old.execute_batch(migration).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO books VALUES (7, 'One', 'one', 1000, 'then');
+             INSERT INTO books VALUES (8, 'Two', 'two', 0, 'then');
+             INSERT INTO book_files VALUES (7, 0, 'one/1.mp3', 5, 6, 9000);
+             INSERT INTO chunks VALUES (3, 7, 1, 0, 1000, 0, 'then', NULL, 100);
+             INSERT INTO output_names VALUES ('one', 7);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        drop(old);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(version(&store.db).unwrap(), 5);
+        let one = store.book("one", "One").unwrap();
+        assert_eq!((one.id, one.position, one.has_chunk), (7, ms(1_000), true));
+        let two = store.book("two", "Two").unwrap();
+        assert_eq!((two.id, two.position, two.has_chunk), (8, ms(0), false));
+        assert!(!one.files_changed && !two.files_changed);
+        assert_eq!(store.files(7).unwrap()[0].duration, Length::from_ms(9_000));
+        assert_eq!(store.last_chunk(7).unwrap().unwrap().number, 1);
+        let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
+        assert_eq!(version(&backup).unwrap(), 4);
+    }
+
+    #[test]
+    fn only_a_place_after_the_start_needs_checking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let id = store.book("one", "One").unwrap().id;
+        let needs_checking = |store: &mut Store| store.book("one", "One").unwrap().files_changed;
+        store.replace_files(id, &[], true).unwrap();
+        assert!(!needs_checking(&mut store));
+
+        store.confirm_position(id, ms(5_000)).unwrap();
+        store.replace_files(id, &[], false).unwrap();
+        assert!(!needs_checking(&mut store));
+        store.replace_files(id, &[], true).unwrap();
+        assert!(needs_checking(&mut store));
+        // A later sync that finds nothing new does not hide the change.
+        store.replace_files(id, &[], false).unwrap();
+        assert!(needs_checking(&mut store));
+
+        store.correct_position(id, ms(4_000)).unwrap();
+        assert!(needs_checking(&mut store));
+        store.correct_position(id, ms(0)).unwrap();
+        assert!(!needs_checking(&mut store));
     }
 
     #[test]
@@ -716,7 +813,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("a.db")).unwrap();
         let old = store.book("one", "Folder").unwrap();
-        store.set_position(old.id, ms(5)).unwrap();
+        store.confirm_position(old.id, ms(5)).unwrap();
         let new = store.book("one", "Album").unwrap();
         assert_eq!((new.id, new.position), (old.id, ms(5)));
         assert_eq!(new.title, "Album");

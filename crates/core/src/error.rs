@@ -26,8 +26,9 @@ pub enum Error {
     LongerThanChunk(Length),
     #[error(
         "the files of \"{title}\" have changed, so your saved place ({position}) may now point \
-         somewhere else. Nothing was exported. Check it with `acidburn list`, correct it with \
-         `acidburn set` if needed, then try again"
+         somewhere else. Nothing was exported. If it is still right, confirm it with \
+         `acidburn set <book> {position}`. Otherwise set the right place the same way. Then try \
+         again"
     )]
     FilesChanged { title: String, position: Position },
     #[error(
