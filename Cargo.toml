@@ -29,6 +29,7 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "warn"
 
-# The audio comparison tests are very slow without this.
-[profile.test]
+# The audio comparison tests are very slow without this. It is only for our own code, because
+# optimizing the hundreds of packages that the window needs takes far longer than it saves.
+[profile.dev.package.acidburn-core]
 opt-level = 2
