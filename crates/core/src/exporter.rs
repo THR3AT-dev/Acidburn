@@ -13,7 +13,8 @@ use crate::time::{Length, file_name_time};
 use crate::{Error, Result};
 
 const TEMP_PREFIX: &str = ".acidburn-";
-const TEMP_SUFFIX: &str = ".part";
+/// Older versions put `.acidburn-*.part` files straight in the output folder.
+const OLD_TEMP_SUFFIX: &str = ".part";
 
 pub struct Export<'a> {
     pub tools: &'a Tools,
@@ -35,22 +36,26 @@ impl Export<'_> {
     /// final names once all of them are complete and have been checked.
     pub fn run(&self, mut progress: impl FnMut(Length)) -> Result<Vec<PathBuf>> {
         fs::create_dir_all(self.output_dir).map_err(Error::io(self.output_dir))?;
-        remove_abandoned_files(self.output_dir);
+        remove_abandoned(self.output_dir);
         self.tools.check_mp3_encoder()?;
 
+        // Some players play files in the order of their directory entries. On FAT, a new entry
+        // goes into the first gap that fits, so temporary files next to the finished ones would
+        // leave gaps that later parts jump into. In their own folder they cannot.
+        let temp_dir = TempDir::new(self.output_dir)?;
         let mut finished = Vec::new();
         let mut done = Length::ZERO;
         for (index, part) in self.parts.iter().enumerate() {
-            let temp = TempFile::new(self.output_dir);
-            let command = self.command(index, &temp.0);
+            let temp = temp_dir.0.join(format!("{index}.mp3"));
+            let command = self.command(index, &temp);
             ffmpeg::run_with_progress(command, |written| progress(done + written))?;
-            self.check_length(part, &temp.0)?;
+            self.check_length(part, &temp)?;
             // Make sure the audio is on disk before the saved position moves past it.
             fs::File::options()
                 .write(true)
-                .open(&temp.0)
+                .open(&temp)
                 .and_then(|file| file.sync_all())
-                .map_err(Error::io(&temp.0))?;
+                .map_err(Error::io(&temp))?;
             finished.push(temp);
             done = done + self.speed.listening_time(part.end.since(part.start));
         }
@@ -58,7 +63,7 @@ impl Export<'_> {
         let mut paths = Vec::new();
         for (index, temp) in finished.iter().enumerate() {
             let path = self.output_dir.join(self.file_name(index));
-            if let Err(e) = fs::rename(&temp.0, &path) {
+            if let Err(e) = fs::rename(temp, &path) {
                 // Do not leave half a workout behind.
                 for path in &paths {
                     let _ = fs::remove_file(path);
@@ -143,41 +148,59 @@ pub fn name_in_path(path: &Path) -> Option<&str> {
     is_export.then_some(name)
 }
 
-/// Removes itself unless it was renamed first.
-struct TempFile(PathBuf);
+/// A folder for unfinished files, inside the output folder so that they can be renamed out of
+/// it. Removes itself and whatever is still in it.
+struct TempDir(PathBuf);
 
-impl TempFile {
-    fn new(dir: &Path) -> Self {
+impl TempDir {
+    fn new(output_dir: &Path) -> Result<Self> {
         // Unique across processes and across exports within this one.
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let process = std::process::id();
-        Self(dir.join(format!("{TEMP_PREFIX}{process}-{unique}{TEMP_SUFFIX}")))
+        let path = output_dir.join(format!("{TEMP_PREFIX}{process}-{unique}"));
+        // Left by a killed process that had the same ID.
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).map_err(Error::io(&path))?;
+        Ok(Self(path))
     }
 }
 
-impl Drop for TempFile {
+impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 /// Cleans up after exports that were killed. Recent files may still be in use.
-fn remove_abandoned_files(dir: &Path) {
+fn remove_abandoned(dir: &Path) {
     let day_ago = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let old = || {
-            entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t < day_ago)
+        let Some(rest) = name.strip_prefix(TEMP_PREFIX) else {
+            continue;
         };
-        if name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX) && old() {
+        // Does not follow links.
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.modified().is_ok_and(|t| t < day_ago) {
+            continue;
+        }
+        if metadata.is_dir() && is_temp_dir_id(rest) {
+            let _ = fs::remove_dir_all(entry.path());
+        } else if metadata.is_file() && rest.ends_with(OLD_TEMP_SUFFIX) {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+/// Whether this is the `process-counter` part of a name made by [`TempDir::new`].
+fn is_temp_dir_id(text: &str) -> bool {
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    text.split_once('-')
+        .is_some_and(|(process, unique)| is_number(process) && is_number(unique))
 }
 
 /// Replaces characters that Windows or FAT-formatted players do not allow.
@@ -199,6 +222,35 @@ pub fn safe_file_name(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_temporary_folders_are_recognised() {
+        assert!(is_temp_dir_id("123-0"));
+        for other in ["", "123", "123-", "-0", "123-0.part", "my-books"] {
+            assert!(!is_temp_dir_id(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_temporary_folder_removes_itself_and_its_files() {
+        let output = std::env::temp_dir().join(format!("acidburn-test-{}", std::process::id()));
+        fs::create_dir_all(&output).unwrap();
+        let temp = TempDir::new(&output).unwrap();
+        fs::write(temp.0.join("0.mp3"), "unfinished").unwrap();
+        fs::write(temp.0.join("1.mp3"), "finished").unwrap();
+        fs::rename(temp.0.join("1.mp3"), output.join("done.mp3")).unwrap();
+        // It is recent, so another process may be using it.
+        remove_abandoned(&output);
+        assert!(temp.0.join("0.mp3").exists());
+
+        drop(temp);
+        let left: Vec<_> = fs::read_dir(&output)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        fs::remove_dir_all(&output).unwrap();
+        assert_eq!(left, ["done.mp3"]);
+    }
 
     #[test]
     fn finds_the_book_in_an_exported_file_name() {
