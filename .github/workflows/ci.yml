@@ -8,8 +8,15 @@ on:
 permissions:
   contents: read
 
+# A new commit in a pull request makes the run of the one before it pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  # Nobody runs a debugger here, and it takes long to write.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   minimum-rust:

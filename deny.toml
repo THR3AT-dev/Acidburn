@@ -1,0 +1,47 @@
+# Rules for third-party packages, checked by cargo-deny on GitHub.
+# To run it here: `cargo install cargo-deny --locked`, then `cargo deny check`.
+
+[graph]
+# Packages for other systems are never part of Acidburn.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Known security problems and withdrawn versions always fail. That a package is no longer
+# maintained only matters for those we chose ourselves.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# All of these allow sharing builds of Acidburn, if their notices are included.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    # Changes to its own files would have to be published. We make none.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # The fonts in the window.
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
+
+[bans]
+# Different packages often need different versions of the same one. We cannot change that.
+multiple-versions = "allow"
+
+[sources]
+# Only crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"

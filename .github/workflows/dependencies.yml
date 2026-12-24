@@ -1,0 +1,31 @@
+name: Dependencies
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  # Security problems are also found in packages that did not change.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    name: third-party packages
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 0.22.3
+      SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-deny
+        run: |
+          name=cargo-deny-$VERSION-x86_64-unknown-linux-musl
+          curl -fsSL -o deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  deny.tar.gz" | sha256sum --check
+          tar -xzf deny.tar.gz -C "$RUNNER_TEMP" --strip-components=1
+          rm deny.tar.gz
+      - name: Check against deny.toml
+        run: '"$RUNNER_TEMP/cargo-deny" --locked check'
