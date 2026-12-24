@@ -2,9 +2,9 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cancel::CancelToken;
 use crate::options::Speed;
@@ -23,6 +23,8 @@ pub const INSTALL_HELP: &str = "Install FFmpeg with your package manager, for ex
 
 /// How often to look for a cancellation while a process has nothing to say.
 const CANCEL_CHECK: Duration = Duration::from_millis(50);
+/// How long to wait for a cancelled process to be gone. It normally takes a moment.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -190,9 +192,14 @@ fn run(
 
     loop {
         if cancel.is_cancelled() {
-            // It may have ended by itself just now, which is as good.
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
+            // The output ends when everything that could write to it is gone.
+            let deadline = Instant::now() + STOP_LIMIT;
+            while Instant::now() < deadline
+                && lines
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok()
+            {}
             return Err(Error::Cancelled);
         }
         match lines.recv_timeout(CANCEL_CHECK) {
@@ -208,6 +215,24 @@ fn run(
     } else {
         Err(failure(&errors))
     }
+}
+
+/// Errors do not matter here: it may have ended by itself just now, which is as good.
+fn stop(child: &mut Child) {
+    // The `ffmpeg.exe` of some package managers, such as Chocolatey, only starts the real one,
+    // which would run on. This has to come first, while the launcher still links the two.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn failure(stderr: &[u8]) -> Error {
@@ -248,7 +273,7 @@ mod tests {
         let cancel = CancelToken::new();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let start = std::time::Instant::now();
+                let start = Instant::now();
                 while size() < 10_000 && start.elapsed() < Duration::from_secs(20) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
