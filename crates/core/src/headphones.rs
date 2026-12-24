@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+use crate::cancel::CancelToken;
 use crate::{Error, Result};
 
 /// Written to the headphones once, to know them by on any system and under any drive letter.
@@ -120,14 +121,21 @@ pub fn set_up(folder: &Path, new_id: String) -> Result<Headphones> {
     })
 }
 
+/// Whether the headphones are in the folder where they were last seen.
+pub fn are_in_place(headphones: &Headphones) -> bool {
+    is_at(headphones, &headphones.folder)
+}
+
+/// A drive that cannot be read is not the headphones.
+fn is_at(headphones: &Headphones, folder: &Path) -> bool {
+    matches!(Marker::read(folder), Ok(Some(marker)) if marker.id == headphones.id)
+}
+
 /// Finds the headphones where they were last seen, or else on any of `drives`.
 pub fn locate(headphones: &Headphones, drives: &[PathBuf]) -> Result<PathBuf> {
     std::iter::once(&headphones.folder)
         .chain(drives)
-        // Drives that cannot be read are not the headphones.
-        .find(
-            |folder| matches!(Marker::read(folder), Ok(Some(marker)) if marker.id == headphones.id),
-        )
+        .find(|folder| is_at(headphones, folder))
         .cloned()
         .ok_or(Error::HeadphonesNotFound)
 }
@@ -176,10 +184,13 @@ fn unescape(text: &str) -> String {
 /// alone. Nothing is deleted until all of `sources` are known to be there.
 /// `progress` receives the fraction done, from 0 to 1.
 ///
+/// If `cancel` is used while copying, the earlier files are gone too.
+///
 /// Returns the new files, and how many old ones were removed.
 pub fn load(
     folder: &Path,
     sources: &[PathBuf],
+    cancel: &CancelToken,
     mut progress: impl FnMut(f64),
 ) -> Result<(Vec<PathBuf>, usize)> {
     let mut marker = Marker::read(folder)?.ok_or(Error::HeadphonesNotFound)?;
@@ -208,10 +219,12 @@ pub fn load(
             continue;
         }
         // Replacing an exact copy, such as one that was dragged there, loses nothing.
-        if !target.is_file() || !same_content(source, &target, |_| ())? {
+        if !target.is_file() || !same_content(source, &target, cancel, |_| ())? {
             return Err(Error::NameTaken(target));
         }
     }
+
+    cancel.check()?;
 
     // Saved first, so that whatever happens next, no file is left that the next load does
     // not know about.
@@ -240,10 +253,10 @@ pub fn load(
     };
     let mut copy_all = || -> Result<()> {
         for (source, target) in sources.iter().zip(&targets) {
-            copy(source, target, &mut step)?;
+            copy(source, target, cancel, &mut step)?;
         }
         for (source, target) in sources.iter().zip(&targets) {
-            if !same_content(source, target, &mut step)? {
+            if !same_content(source, target, cancel, &mut step)? {
                 return Err(Error::BadCopy(target.clone()));
             }
         }
@@ -273,11 +286,17 @@ fn delete(path: &Path) -> Result<bool> {
     }
 }
 
-fn copy(source: &Path, target: &Path, step: &mut impl FnMut(u64)) -> Result<()> {
+fn copy(
+    source: &Path,
+    target: &Path,
+    cancel: &CancelToken,
+    step: &mut impl FnMut(u64),
+) -> Result<()> {
     let mut from = File::open(source).map_err(Error::io(source))?;
     let mut to = File::create_new(target).map_err(Error::io(target))?;
     let mut block = vec![0; BLOCK];
     loop {
+        cancel.check()?;
         let length = from.read(&mut block).map_err(Error::io(source))?;
         if length == 0 {
             break;
@@ -291,7 +310,12 @@ fn copy(source: &Path, target: &Path, step: &mut impl FnMut(u64)) -> Result<()> 
 }
 
 /// Compares with what is really on the drive of `target`, where the system allows it.
-fn same_content(source: &Path, target: &Path, mut step: impl FnMut(u64)) -> Result<bool> {
+fn same_content(
+    source: &Path,
+    target: &Path,
+    cancel: &CancelToken,
+    mut step: impl FnMut(u64),
+) -> Result<bool> {
     let mut a = File::open(source).map_err(Error::io(source))?;
     let mut b = File::open(target).map_err(Error::io(target))?;
     let size = |file: &File, path| file.metadata().map(|m| m.len()).map_err(Error::io(path));
@@ -302,6 +326,7 @@ fn same_content(source: &Path, target: &Path, mut step: impl FnMut(u64)) -> Resu
     forget_cached(&b);
     let (mut block_a, mut block_b) = (vec![0; BLOCK], vec![0; BLOCK]);
     while left > 0 {
+        cancel.check()?;
         let length = left.min(BLOCK as u64) as usize;
         let (part_a, part_b) = (&mut block_a[..length], &mut block_b[..length]);
         a.read_exact(part_a).map_err(Error::io(source))?;
@@ -393,7 +418,7 @@ mod tests {
         }
 
         fn load(&self, sources: &[PathBuf]) -> Result<(Vec<PathBuf>, usize)> {
-            load(&self.folder, sources, |_| ())
+            load(&self.folder, sources, &CancelToken::new(), |_| ())
         }
 
         fn names(&self) -> Vec<String> {
@@ -416,7 +441,8 @@ mod tests {
         assert_eq!(setup.names(), ["a 1.mp3", "a 2.mp3", "song.mp3"]);
         let second = setup.sources(&[("b.mp3", "three")]);
         let mut last = 0.0;
-        let (files, removed) = load(&setup.folder, &second, |done| last = done).unwrap();
+        let cancel = CancelToken::new();
+        let (files, removed) = load(&setup.folder, &second, &cancel, |done| last = done).unwrap();
         assert_eq!((files, removed), (vec![setup.folder.join("b.mp3")], 2));
         assert_eq!(last, 1.0);
         assert_eq!(setup.names(), ["b.mp3", "song.mp3"]);
@@ -424,6 +450,27 @@ mod tests {
         // The same workout again.
         assert_eq!(setup.load(&second).unwrap().1, 1);
         assert_eq!(setup.names(), ["b.mp3", "song.mp3"]);
+    }
+
+    #[test]
+    fn a_cancelled_load_leaves_no_half_workout() {
+        let setup = Setup::new();
+        fs::write(setup.folder.join("song.mp3"), "mine").unwrap();
+        setup.load(&setup.sources(&[("a.mp3", "one")])).unwrap();
+        let next = setup.sources(&[("b 1.mp3", "two"), ("b 2.mp3", "three")]);
+        // Before anything was copied, nothing changes.
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = load(&setup.folder, &next, &cancel, |_| ());
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(setup.names(), ["a.mp3", "song.mp3"]);
+        // Halfway, after the first file.
+        let cancel = CancelToken::new();
+        let result = load(&setup.folder, &next, &cancel, |_| cancel.cancel());
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(setup.names(), ["song.mp3"]);
+        setup.load(&next).unwrap();
+        assert_eq!(setup.names(), ["b 1.mp3", "b 2.mp3", "song.mp3"]);
     }
 
     #[test]

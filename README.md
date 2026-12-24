@@ -21,7 +21,32 @@ You need [Rust](https://rustup.rs) and FFmpeg:
 Then, from this folder:
 
 ```sh
-cargo install --path crates/cli
+cargo install --path crates/gui   # the window
+cargo install --path crates/cli   # the command line, if you want it too
+```
+
+## The window
+
+Start `acidburn-gui`. The first time, it asks for:
+
+- **Audiobooks:** the folder with your books.
+- **Workouts:** where the files for your headphones are made.
+- **Headphones:** the drive they show up as when plugged in. You can also add them later.
+
+After that, choose a book and a length, and click **Send to Headphones**. It makes the next part, copies it, checks the copy and ejects the headphones. On Windows, eject them yourself.
+
+Your place in the book only moves if the workout gets to the headphones. If you cancel, or the cable comes loose, you can simply try again.
+
+- **Didn't finish it?** sets your place by how much of the last workout you heard. Choose 0 minutes to go back to before it.
+- **Send it again** copies the last workout once more, without moving your place.
+- **Only make the file** leaves the workout in the Workouts folder. This does move your place.
+- **Settings** also has the playback speed, splitting, and deleting old workouts. [Options](#options) explains them.
+
+The window and the command line share your books, places and settings.
+
+## The command line
+
+```sh
 acidburn config --library ~/audiobooks --output ~/workouts --length 1h
 ```
 
@@ -31,7 +56,7 @@ In the library folder, each subfolder of audio files is one book, and so is each
 
 A book split into disc folders, such as `Dune/CD1` and `Dune/CD2`, is also one book. The folders must be named `CD`, `Disc`, `Disk` or `Part` plus a number and nothing else, and there must be at least two with different numbers, with no other audio folders or files next to them. `Part` folders cannot be mixed with the other kinds.
 
-## Use
+### Use
 
 ```sh
 acidburn next dune             # start a book: export the first workout
@@ -57,7 +82,7 @@ If you give `next` only one thing and it reads as a length, such as `45m` or `90
 
 Chunks end at a pause in the narration, up to 30 seconds earlier or later than you asked, so they don't stop mid-sentence. If there is no pause nearby, they end on time.
 
-## Headphones
+### Headphones
 
 Plug in your headphones and set them up once, with the folder they show up as:
 

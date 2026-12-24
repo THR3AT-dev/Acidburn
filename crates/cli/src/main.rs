@@ -320,7 +320,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             println!("Run `acidburn clean` to delete files you no longer need.");
         }
         Command::Load { book, no_eject } => {
-            let result = with_progress("Loading", |progress| app.load(book.as_deref(), progress));
+            let cancel = CancelToken::new();
+            let result = with_progress("Loading", |progress| {
+                app.load(book.as_deref(), &cancel, progress)
+            });
             let loaded = result.map_err(|e| -> Box<dyn StdError> {
                 match e {
                     Error::NoHeadphones => {
