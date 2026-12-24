@@ -3,7 +3,7 @@
 use eframe::egui::style::HandleShape;
 use eframe::egui::{
     self, Align2, Button, Color32, CornerRadius, FontId, Link, Rect, Response, RichText, Sense,
-    Slider, Stroke, TextStyle, Ui, Vec2, vec2,
+    Slider, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetText, vec2,
 };
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x17);
@@ -15,6 +15,8 @@ pub const GO: Color32 = Color32::from_rgb(0x7d, 0xff, 0x2a);
 pub const ON_GO: Color32 = Color32::from_rgb(0x0b, 0x1a, 0x02);
 pub const BOOK: Color32 = Color32::from_rgb(0x00, 0xd5, 0xee);
 pub const BOOK_PANEL: Color32 = Color32::from_rgb(0x0c, 0x2a, 0x35);
+pub const MUSIC: Color32 = Color32::from_rgb(0xff, 0x5a, 0xde);
+pub const MUSIC_PANEL: Color32 = Color32::from_rgb(0x33, 0x13, 0x30);
 pub const WARNING: Color32 = Color32::from_rgb(0xff, 0xb4, 0x54);
 
 /// The range of the length slider, in minutes.
@@ -95,13 +97,79 @@ pub fn bar(ui: &mut Ui, done: f64, height: f32, color: Color32) {
     }
 }
 
+/// One of the two things a workout can be. `color` is for its edge and its inside.
+pub fn card(
+    ui: &mut Ui,
+    selected: bool,
+    title: &str,
+    about: &str,
+    width: f32,
+    color: (Color32, Color32),
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 70.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, title)
+    });
+    let (edge, inside) = if selected { color } else { (LINE, BACKGROUND) };
+    let edge = if response.has_focus() { TEXT } else { edge };
+    let text = if selected || response.hovered() {
+        TEXT
+    } else {
+        DIM
+    };
+    let painter = ui.painter();
+    painter.rect(rect, 8, inside, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let inner = rect.shrink(12.0);
+    let title = RichText::new(title).size(15.0).strong().color(text);
+    let title = one_line(ui, title, inner.width());
+    let about = one_line(ui, small(about).color(text), inner.width());
+    painter.galley(inner.left_top(), title, text);
+    let bottom = inner.left_bottom() - vec2(0.0, about.size().y);
+    painter.galley(bottom, about, text);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One of several, with a note at the end.
+pub fn choice(ui: &mut Ui, selected: bool, title: &str, note: &str, color: Color32) -> Response {
+    let size = vec2(ui.available_width(), 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, title)
+    });
+    let painter = ui.painter();
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 6, PANEL);
+    }
+    let middle = rect.left_center() + vec2(17.0, 0.0);
+    let ring = if selected {
+        Stroke::new(4.0, color)
+    } else {
+        Stroke::new(2.0, DIM)
+    };
+    painter.circle_stroke(middle, 7.0 - ring.width / 2.0, ring);
+    let note = one_line(ui, dim(note), rect.width() / 2.0);
+    let note_left = rect.right() - 10.0 - note.size().x;
+    let left = rect.left() + 34.0;
+    let title = one_line(ui, RichText::new(title), note_left - 10.0 - left);
+    let top = |height: f32| rect.center().y - height / 2.0;
+    painter.galley(egui::pos2(left, top(title.size().y)), title, TEXT);
+    painter.galley(egui::pos2(note_left, top(note.size().y)), note, DIM);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Text that is cut off if it is too wide.
+fn one_line(ui: &Ui, text: RichText, width: f32) -> std::sync::Arc<egui::Galley> {
+    let wrap = Some(TextWrapMode::Truncate);
+    WidgetText::from(text).into_galley(ui, wrap, width.max(0.0), TextStyle::Body)
+}
+
 /// Moves by single minutes. The numbers below it are the only places it jumps to.
-pub fn minutes_slider(ui: &mut Ui, minutes: &mut u32) {
+pub fn minutes_slider(ui: &mut Ui, minutes: &mut u32, color: Color32) {
     let slider = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = ui.available_width();
             ui.spacing_mut().slider_rail_height = 6.0;
-            ui.visuals_mut().selection.bg_fill = BOOK;
+            ui.visuals_mut().selection.bg_fill = color;
             let widgets = &mut ui.visuals_mut().widgets;
             for widget in [
                 &mut widgets.inactive,
@@ -109,7 +177,7 @@ pub fn minutes_slider(ui: &mut Ui, minutes: &mut u32) {
                 &mut widgets.active,
             ] {
                 widget.bg_fill = LINE;
-                widget.fg_stroke = Stroke::new(5.0, BOOK);
+                widget.fg_stroke = Stroke::new(5.0, color);
             }
             ui.add(
                 Slider::new(minutes, MINUTES)

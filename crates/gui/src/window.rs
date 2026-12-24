@@ -3,14 +3,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use acidburn_core::{BookStatus, CancelToken, Chunk, Ending, Length, Position, Settings, Speed};
+use acidburn_core::{
+    BookStatus, CancelToken, Chunk, Ending, Length, Playlist, Position, Settings, Speed,
+};
 use eframe::egui::{
     self, Align, Button, CentralPanel, DragValue, Frame, Layout, Margin, Panel, RichText,
-    ScrollArea, Slider, Stroke, TextEdit, Ui,
+    ScrollArea, Slider, TextEdit, Ui,
 };
 
-use crate::style::{self, BOOK, BOOK_PANEL, DIM, GO, WARNING, bar, dim, go, link, small};
-use crate::worker::{Event, Outcome, Request, State, Worker, files_of};
+use crate::style::{
+    self, BOOK, BOOK_PANEL, DIM, GO, MUSIC, MUSIC_PANEL, WARNING, bar, dim, go, link, small,
+};
+use crate::worker::{Event, Outcome, Request, State, Worker, files_of, songs_of};
 
 const MINUTE_MS: u64 = 60_000;
 /// Of what is shown. The rest of a larger window stays empty.
@@ -25,8 +29,11 @@ pub struct Window {
     broken: Option<String>,
     message: Option<Message>,
     screen: Screen,
+    kind: Kind,
     /// The ID and title of the chosen book.
     book: Option<(i64, String)>,
+    /// The path of the chosen playlist.
+    playlist: Option<String>,
     minutes: u32,
     /// The text of the place being edited.
     place: Option<String>,
@@ -35,6 +42,13 @@ pub struct Window {
     /// The number of old files and their size, while asking.
     can_clean: Option<(usize, u64)>,
     picking: Option<Receiver<(Folder, Option<PathBuf>)>>,
+}
+
+/// What the workout is. It is never both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Book,
+    Music,
 }
 
 struct Busy {
@@ -66,6 +80,7 @@ struct Draft {
 enum Folder {
     Library,
     Output,
+    Music,
     Headphones,
 }
 
@@ -84,7 +99,9 @@ impl Window {
             broken: None,
             message: None,
             screen: Screen::Workout,
+            kind: Kind::Book,
             book: None,
+            playlist: None,
             minutes: 60,
             place: None,
             heard: None,
@@ -115,6 +132,7 @@ impl Window {
                     match folder {
                         Folder::Library => draft.settings.library_dir = Some(path),
                         Folder::Output => draft.settings.output_dir = Some(path),
+                        Folder::Music => draft.settings.music_dir = Some(path),
                         Folder::Headphones => draft.headphones = Some(path),
                     }
                 }
@@ -197,6 +215,15 @@ impl Window {
                 .or(books.first())
                 .map(|book| (book.id, book.title.clone()));
         }
+        if let Some(Ok(music)) = &state.music {
+            let playlists = &music.playlists;
+            if !playlists
+                .iter()
+                .any(|p| Some(&p.path) == self.playlist.as_ref())
+            {
+                self.playlist = playlists.first().map(|playlist| playlist.path.clone());
+            }
+        }
         let settings = &state.settings;
         let is_new = settings.library_dir.is_none() || settings.output_dir.is_none();
         if is_new && !matches!(self.screen, Screen::Settings(_)) {
@@ -207,9 +234,9 @@ impl Window {
 
     fn ask(&mut self, request: Request, what: &str) {
         let cancel = match &request {
-            Request::Start { cancel, .. } | Request::LoadAgain { cancel, .. } => {
-                Some(cancel.clone())
-            }
+            Request::Start { cancel, .. }
+            | Request::LoadAgain { cancel, .. }
+            | Request::SendMusic { cancel, .. } => Some(cancel.clone()),
             _ => None,
         };
         self.message = None;
@@ -253,6 +280,12 @@ impl Window {
         let listing = self.state.as_ref()?.listing.as_ref().ok()?;
         let (id, _) = self.book.as_ref()?;
         listing.books.iter().find(|book| book.id == *id).cloned()
+    }
+
+    fn chosen_playlist(&self) -> Option<&Playlist> {
+        let music = self.state.as_ref()?.music.as_ref()?.as_ref().ok()?;
+        let path = self.playlist.as_ref()?;
+        music.playlists.iter().find(|p| p.path == *path)
     }
 
     fn workout_screen(&mut self, ui: &mut Ui) {
@@ -301,14 +334,98 @@ impl Window {
                 }
                 ui.add_enabled_ui(self.busy.is_none(), |ui| {
                     ui.heading("What's for this workout?");
+                    self.kinds(ui, book.as_ref());
                     ui.add_space(4.0);
-                    match &book {
-                        Some(book) => self.book_card(ui, book),
-                        None => self.no_book(ui),
+                    match (self.kind, &book) {
+                        (Kind::Music, book) => self.music(ui, book.as_ref()),
+                        (Kind::Book, Some(book)) => self.book(ui, book),
+                        (Kind::Book, None) => self.no_book(ui),
                     }
                 });
             });
         });
+    }
+
+    /// The choice between a book and music.
+    fn kinds(&mut self, ui: &mut Ui, book: Option<&BookStatus>) {
+        let about_book = match book {
+            Some(book) if book.is_finished() => format!("{}, finished", book.title),
+            Some(book) => format!("{}, next part", book.title),
+            None => "No books".into(),
+        };
+        let about_music = match self.state.as_ref().and_then(|state| state.music.as_ref()) {
+            None => "Not set up".into(),
+            Some(Err(_)) => "Folder not found".into(),
+            Some(Ok(music)) => match music.playlists.len() {
+                0 => "No songs".into(),
+                1 => "1 playlist".into(),
+                count => format!("{count} playlists"),
+            },
+        };
+        let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        ui.horizontal(|ui| {
+            for (kind, title, about, color) in [
+                (Kind::Book, "Audiobook", about_book, (BOOK, BOOK_PANEL)),
+                (Kind::Music, "Music", about_music, (MUSIC, MUSIC_PANEL)),
+            ] {
+                let is_on = self.kind == kind;
+                if style::card(ui, is_on, title, &about, width, color).clicked() && !is_on {
+                    self.kind = kind;
+                    self.message = None;
+                    self.place = None;
+                    self.heard = None;
+                }
+            }
+        });
+    }
+
+    fn music(&mut self, ui: &mut Ui, book: Option<&BookStatus>) {
+        let Some(state) = &self.state else { return };
+        let (mut refresh, mut settings) = (false, false);
+        match &state.music {
+            None => {
+                ui.label(
+                    "Choose the folder with your music. Each folder of songs in it is a playlist.",
+                );
+                settings = ui.button("Open settings").clicked();
+            }
+            Some(Err(problem)) => {
+                ui.colored_label(WARNING, problem);
+                refresh = ui.button("Look again").clicked();
+            }
+            Some(Ok(music)) if music.playlists.is_empty() => {
+                let folder = state.settings.music_dir.clone().unwrap_or_default();
+                ui.label(format!("There are no songs in {}.", folder.display()));
+                refresh = ui.button("Look again").clicked();
+            }
+            Some(Ok(music)) => {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for playlist in &music.playlists {
+                        let is_on = self.playlist.as_ref() == Some(&playlist.path);
+                        let songs = songs_of(playlist.songs.len());
+                        if style::choice(ui, is_on, &playlist.title, &songs, MUSIC).clicked() {
+                            self.playlist = Some(playlist.path.clone());
+                        }
+                    }
+                });
+                let place = book.map_or_else(String::new, |book| {
+                    format!(" Your place in {} stays at {}.", book.title, book.position)
+                });
+                ui.label(dim(format!("Shuffled each time.{place}")));
+                refresh = link(ui, "Look for new songs").clicked();
+            }
+        }
+        if let Some(Ok(music)) = &state.music {
+            for problem in &music.problems {
+                ui.label(dim(format!("Skipped {problem}")));
+            }
+        }
+        if settings {
+            self.open_settings();
+        } else if refresh {
+            self.ask(Request::Refresh, "Looking for your music");
+        }
     }
 
     /// The library cannot be read, or is empty.
@@ -330,26 +447,16 @@ impl Window {
         }
     }
 
-    fn book_card(&mut self, ui: &mut Ui, book: &BookStatus) {
-        Frame::new()
-            .fill(BOOK_PANEL)
-            .stroke(Stroke::new(1.0, BOOK))
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+    fn book(&mut self, ui: &mut Ui, book: &BookStatus) {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if link(ui, "Change book").clicked() {
+                self.message = None;
+                self.screen = Screen::Books;
+            }
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.label(RichText::new(&book.title).size(17.0).strong());
-                ui.horizontal(|ui| {
-                    ui.label(dim("Audiobook"));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if link(ui, "Change book").clicked() {
-                            self.message = None;
-                            self.screen = Screen::Books;
-                        }
-                    });
-                });
             });
-        ui.add_space(4.0);
+        });
         bar(ui, fraction(book), 6.0, BOOK);
         if self.place.is_some() || book.files_changed {
             self.place_editor(ui, book);
@@ -482,21 +589,43 @@ impl Window {
 
     /// The length, the button, and how it is going.
     fn start_panel(&mut self, ui: &mut Ui, book: Option<&BookStatus>, is_set_up: bool) {
-        if let Some(book) = book {
+        let playlist = self.chosen_playlist().map(|playlist| playlist.path.clone());
+        let (is_ready, color) = match self.kind {
+            Kind::Book => (book.is_some(), BOOK),
+            Kind::Music => (playlist.is_some(), MUSIC),
+        };
+        if is_ready {
             ui.add_enabled_ui(self.busy.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(self.minutes.to_string()).size(26.0).strong());
                     ui.label(RichText::new("minutes").color(DIM));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(dim(self.stops_at(book)));
+                        ui.label(dim(match (self.kind, book) {
+                            (Kind::Book, Some(book)) => self.stops_at(book),
+                            _ => "And one more song".into(),
+                        }));
                     });
                 });
-                style::minutes_slider(ui, &mut self.minutes);
+                style::minutes_slider(ui, &mut self.minutes, color);
             });
         }
         ui.add_space(4.0);
         if self.busy.is_some() {
             self.progress(ui);
+        } else if self.kind == Kind::Music {
+            if let Some(playlist) = playlist {
+                if go(ui, is_set_up, "Send to Headphones").clicked() {
+                    let request = Request::SendMusic {
+                        playlist,
+                        length: Length::from_ms(u64::from(self.minutes) * MINUTE_MS),
+                        cancel: CancelToken::new(),
+                    };
+                    self.ask(request, "Choosing songs");
+                }
+                if !is_set_up {
+                    ui.label(dim("Choose your headphones in Settings first."));
+                }
+            }
         } else if let Some(book) = book {
             let can_start = !book.is_finished() && !book.files_changed;
             let label = if is_set_up {
@@ -705,6 +834,12 @@ impl Window {
                                 "Workouts",
                                 "Where the files for your headphones are made.",
                                 &settings.output_dir,
+                            ),
+                            (
+                                Folder::Music,
+                                "Music",
+                                "If you want music too. Each folder of songs in it is a playlist.",
+                                &settings.music_dir,
                             ),
                             (
                                 Folder::Headphones,

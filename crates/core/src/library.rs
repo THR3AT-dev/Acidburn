@@ -36,7 +36,7 @@ pub struct Scan {
 }
 
 /// Every folder that directly contains audio is a book, as is every audio file
-/// directly in `root`. `ignore` is the output folder, which may be inside `root`.
+/// directly in `root`. `ignore` are other folders of Acidburn, which may be inside `root`.
 ///
 /// The exception is a folder of discs, which is one book. To avoid joining books that do
 /// not belong together, all of this must be true:
@@ -44,7 +44,7 @@ pub struct Scan {
 /// - At least two of its subfolders contain audio, and all of those are named as discs of
 ///   the same kind (see [`disc_number`]), each with a different number.
 /// - The audio is directly in the disc folders, not in folders further down.
-pub fn scan(root: &Path, ignore: Option<&Path>) -> Result<Scan> {
+pub fn scan(root: &Path, ignore: &[&Path]) -> Result<Scan> {
     let mut scan = Scan::default();
     // The library itself must be readable; problems further down are only noted.
     fs::read_dir(root).map_err(Error::io(root))?;
@@ -54,7 +54,7 @@ pub fn scan(root: &Path, ignore: Option<&Path>) -> Result<Scan> {
     Ok(scan)
 }
 
-fn visit(root: &Path, dir: &Path, ignore: Option<&Path>, scan: &mut Scan) {
+fn visit(root: &Path, dir: &Path, ignore: &[&Path], scan: &mut Scan) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -71,7 +71,7 @@ fn visit(root: &Path, dir: &Path, ignore: Option<&Path>, scan: &mut Scan) {
         let hidden = path
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with('.'));
-        if hidden || Some(path.as_path()) == ignore {
+        if hidden || ignore.contains(&path.as_path()) {
             continue;
         }
         if path.is_dir() {
@@ -381,7 +381,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "").unwrap();
         }
-        let scan = scan(root, Some(&root.join("Workouts"))).unwrap();
+        let scan = scan(root, &[&root.join("Workouts")]).unwrap();
         let titles: Vec<_> = scan.books.iter().map(|b| b.title.as_str()).collect();
         assert_eq!(titles, ["Book One", "Loose"]);
         assert!(scan.books[0].files[0].path.ends_with("2.mp3"));
@@ -396,7 +396,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "").unwrap();
         }
-        let mut books: Vec<_> = scan(dir.path(), None)
+        let mut books: Vec<_> = scan(dir.path(), &[])
             .unwrap()
             .books
             .into_iter()

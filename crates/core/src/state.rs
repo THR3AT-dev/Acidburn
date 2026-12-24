@@ -94,6 +94,8 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 pub struct Settings {
     pub library_dir: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
+    /// Each folder of songs in it is a playlist.
+    pub music_dir: Option<PathBuf>,
     /// How long a workout is if no length is given, in listening time.
     pub workout_length: Option<Length>,
     /// Used for every chunk, unless a workout overrides them.
@@ -189,6 +191,7 @@ impl Store {
         Ok(Settings {
             library_dir: get("library_dir")?.map(PathBuf::from),
             output_dir: get("output_dir")?.map(PathBuf::from),
+            music_dir: get("music_dir")?.map(PathBuf::from),
             workout_length: length("workout_length_ms")?,
             export: ExportOptions {
                 part_length: length("part_length_ms")?,
@@ -221,6 +224,7 @@ impl Store {
         for (key, value) in [
             ("library_dir", text(&settings.library_dir)?),
             ("output_dir", text(&settings.output_dir)?),
+            ("music_dir", text(&settings.music_dir)?),
             ("workout_length_ms", length(settings.workout_length)),
             ("part_length_ms", length(export.part_length)),
             ("ending", Some(ending.to_owned())),
@@ -1092,6 +1096,7 @@ mod tests {
         let mut settings = Settings {
             library_dir: Some("books".into()),
             output_dir: Some("out".into()),
+            music_dir: Some("/music".into()),
             workout_length: Some(Length::from_secs(3600)),
             export: ExportOptions {
                 part_length: Some(Length::from_secs(600)),

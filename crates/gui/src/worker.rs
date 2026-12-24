@@ -5,7 +5,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use acidburn_core::{
-    App, BookRef, CancelToken, CleanOptions, Ejected, Error, Length, Listing, Position, Settings,
+    App, BookRef, CancelToken, CleanOptions, Ejected, Error, Length, Listing, Loaded, MusicListing,
+    Position, Settings,
 };
 
 /// How often to look whether the headphones are connected.
@@ -25,6 +26,13 @@ pub enum Request {
     /// Puts the last workout on the headphones once more.
     LoadAgain {
         book: i64,
+        cancel: CancelToken,
+    },
+    /// Puts shuffled songs on the headphones. Does not move the place in any book.
+    SendMusic {
+        /// Its path.
+        playlist: String,
+        length: Length,
         cancel: CancelToken,
     },
     SetPosition {
@@ -56,6 +64,8 @@ pub struct State {
     pub headphones: Option<PathBuf>,
     pub connected: bool,
     pub listing: Result<Listing, String>,
+    /// Nothing if no music folder was chosen.
+    pub music: Option<Result<MusicListing, String>>,
 }
 
 #[derive(Debug)]
@@ -147,11 +157,16 @@ fn state(app: &mut App, send: &impl Fn(Event)) -> Result<State, Error> {
         Some(_) => app.list(measuring(send)).map_err(|e| explain(&e)),
         None => Ok(Listing::default()),
     };
+    let music = settings
+        .music_dir
+        .is_some()
+        .then(|| app.playlists().map_err(|e| explain(&e)));
     Ok(State {
         settings,
         headphones: app.headphones()?.map(|headphones| headphones.folder),
         connected: app.headphones_in_place()?,
         listing,
+        music,
     })
 }
 
@@ -180,12 +195,12 @@ fn run(app: &mut App, request: Request, send: &impl Fn(Event)) -> Outcome {
         } => make_next(app, book, length, &cancel, send),
         Request::LoadAgain { book, cancel } => load(app, book, 0.0, &cancel, send)
             .map(|ending| format!("Ready. {ending}"))
-            .map_err(|e| match e {
-                Error::Cancelled => {
-                    "Cancelled. There may be no workout on the headphones now.".to_owned()
-                }
-                e => explain(&e),
-            }),
+            .map_err(|e| not_loaded(&e)),
+        Request::SendMusic {
+            playlist,
+            length,
+            cancel,
+        } => send_music(app, &playlist, length, &cancel, send).map_err(|e| not_loaded(&e)),
         Request::SetPosition { book, position } => app
             .set_position(BookRef::Id(book), position, measuring(send))
             .map(|status| format!("Your place is now {}.", status.position))
@@ -260,10 +275,7 @@ fn send_next(
         Ok(ending) => return Ok(format!("Ready. {ending}{}", end_note(is_end))),
         Err(e) => e,
     };
-    let problem = match &error {
-        Error::Cancelled => "Cancelled. There may be no workout on the headphones now.".to_owned(),
-        e => explain(e),
-    };
+    let problem = not_loaded(&error);
     Err(match app.undo(BookRef::Id(book)) {
         Ok((_, chunk)) => format!(
             "{problem} Your place in the book is still {}.",
@@ -274,6 +286,43 @@ fn send_next(
             explain(&e)
         ),
     })
+}
+
+fn not_loaded(error: &Error) -> String {
+    match error {
+        Error::Cancelled => "Cancelled. There may be no workout on the headphones now.".into(),
+        e => explain(e),
+    }
+}
+
+fn send_music(
+    app: &mut App,
+    playlist: &str,
+    length: Length,
+    cancel: &CancelToken,
+    send: &impl Fn(Event),
+) -> Result<String, Error> {
+    let music = app.load_music(playlist, length, cancel, |done| {
+        send(Event::Progress {
+            what: "Sending the music".into(),
+            done: Some(done),
+        });
+    })?;
+    let count = music.loaded.files.len();
+    let mut text = format!(
+        "Ready. {} {}, {}.",
+        eject(app, &music.loaded),
+        songs_of(count),
+        music.length
+    );
+    if music.is_short {
+        text += " That is the whole playlist, so it ends before your workout does.";
+    }
+    match music.skipped.len() {
+        0 => {}
+        skipped => text += &format!(" Left out {} that cannot be read.", songs_of(skipped)),
+    }
+    Ok(text)
 }
 
 /// Returns the folder it is in, and whether it is the end of the book.
@@ -319,18 +368,24 @@ fn load(
             done: Some(from + done * (1.0 - from)),
         });
     };
-    const EJECT: &str = "Eject the headphones before you unplug them.";
     let loaded = match app.load(BookRef::Id(book), cancel, copying) {
         Ok(loaded) => loaded,
         // The output folder is on them, so it is where it should be.
         Err(Error::AlreadyOnHeadphones) => return Ok(EJECT.into()),
         Err(e) => return Err(e),
     };
-    Ok(match app.eject(&loaded) {
+    Ok(eject(app, &loaded))
+}
+
+const EJECT: &str = "Eject the headphones before you unplug them.";
+
+/// Returns what the user has to know about unplugging the headphones.
+fn eject(app: &App, loaded: &Loaded) -> String {
+    match app.eject(loaded) {
         Ejected::Yes => "You can unplug the headphones now.".into(),
         Ejected::Unsupported => EJECT.into(),
         Ejected::Failed(reason) => format!("{EJECT} It did not work from here: {reason}"),
-    })
+    }
 }
 
 fn end_note(is_end: bool) -> &'static str {
@@ -385,6 +440,10 @@ pub fn files_of(files: usize, bytes: u64) -> String {
     format!("{files} {word} ({} MB)", bytes.div_ceil(1_000_000))
 }
 
+pub fn songs_of(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "song" } else { "songs" })
+}
+
 /// An error as sentences, with what to do about it in this window.
 fn explain(error: &Error) -> String {
     let advice = match error {
@@ -392,6 +451,7 @@ fn explain(error: &Error) -> String {
         Error::BookMissing(_) => "Put it back, or choose another book.",
         Error::Finished(_) => "Choose another book, or change your place in this one.",
         Error::FilesChanged { .. } => "Check your place first.",
+        Error::PlaylistMissing => "Choose another one.",
         Error::NoHeadphones => "Choose them in Settings.",
         Error::HeadphonesNotFound => "If you formatted them, choose them again in Settings.",
         Error::ExportGone(_) => {

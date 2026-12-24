@@ -1416,3 +1416,91 @@ fn books_can_be_found_by_id() {
         Err(Error::UnknownBook(_))
     ));
 }
+
+#[test]
+fn music_fills_the_workout_and_one_song_more() {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "Dune.mp3", 60, &[]);
+    let mut setup = Setup::new(library.path());
+    let dir = setup.dir.path().to_owned();
+    let music = dir.join("music");
+    for n in 1..=8 {
+        make_tone(&music, &format!("Run/{n}.mp3"), 10, &[]);
+    }
+    make_tone(&music, "Slow/1.flac", 10, &[]);
+    make_tone(&music, "Slow/2.mp3", 10, &[]);
+    std::fs::write(music.join("Slow/broken.mp3"), "not music").unwrap();
+    make_tone(&music, "single.mp3", 10, &[]);
+    std::fs::create_dir(dir.join("headphones")).unwrap();
+    std::fs::write(dir.join("headphones/mine.mp3"), "mine").unwrap();
+    setup
+        .app
+        .set_headphones(Some(&dir.join("headphones")))
+        .unwrap();
+    assert!(matches!(
+        setup.app.playlists(),
+        Err(Error::NotConfigured("music"))
+    ));
+
+    let mut settings = setup.app.settings().unwrap();
+    settings.music_dir = Some(library.path().into());
+    let same = setup.app.save_settings(settings.clone());
+    assert!(matches!(same, Err(Error::InvalidSetting(_))));
+    // Workouts made inside the music folder are not music.
+    settings.music_dir = Some(music.clone());
+    settings.output_dir = Some(music.join("Workouts"));
+    let saved = setup.app.save_settings(settings).unwrap();
+    assert_eq!(setup.app.settings().unwrap(), saved);
+    setup.next("dune", 20_000).unwrap();
+    let playlists = setup.app.playlists().unwrap().playlists;
+    let found: Vec<_> = playlists
+        .iter()
+        .map(|p| (p.title.as_str(), p.path.as_str(), p.songs.len()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Run", "Run", 8),
+            ("Slow", "Slow", 3),
+            ("Loose songs", "", 1)
+        ]
+    );
+
+    let mut load = |playlist: &str, seconds| {
+        let length = Length::from_secs(seconds);
+        let cancel = CancelToken::new();
+        setup.app.load_music(playlist, length, &cancel, |_| ())
+    };
+    let on_headphones = || {
+        let files = std::fs::read_dir(dir.join("headphones")).unwrap();
+        files
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "mp3"))
+            .count()
+    };
+    // Three songs last for 25 seconds.
+    let run = load("Run", 25).unwrap();
+    assert_eq!(run.loaded.files.len(), 4);
+    assert!(run.loaded.files[0].ends_with("Run - 01 of 04.mp3"));
+    assert!(!run.is_short && run.length > Length::from_secs(39));
+    assert_eq!(on_headphones(), 4 + 1);
+
+    let slow = load("Slow", 60).unwrap();
+    assert!(slow.is_short);
+    assert_eq!(slow.skipped, [music.join("Slow/broken.mp3")]);
+    assert_eq!((slow.loaded.files.len(), slow.loaded.removed), (2, 4));
+    for file in &slow.loaded.files {
+        assert_eq!(&std::fs::read(file).unwrap()[..3], b"ID3");
+        assert!(decode(file).len() > 9 * RATE);
+    }
+    assert_eq!(on_headphones(), 2 + 1);
+    assert!(matches!(load("Gone", 60), Err(Error::PlaylistMissing)));
+    assert_eq!(on_headphones(), 2 + 1);
+
+    // The converted song was only needed for copying, and the book did not move.
+    assert_eq!(
+        std::fs::read_dir(music.join("Workouts")).unwrap().count(),
+        1
+    );
+    assert_eq!(setup.position("Dune"), 20_000);
+}

@@ -67,6 +67,12 @@ pub enum Error {
     WrongLength { expected: Length, actual: Length },
     #[error("{}: this folder is missing. If it is on a drive, connect it and try again", .0.display())]
     MissingFolder(PathBuf),
+    #[error("this playlist is not in the music folder any more")]
+    PlaylistMissing,
+    #[error("none of the songs in \"{0}\" could be read")]
+    NoSongs(String),
+    #[error("{} is gone. The headphones were not changed", .0.display())]
+    SongGone(PathBuf),
     #[error("no headphones are set up yet")]
     NoHeadphones,
     #[error("the headphones were not found. Check that they are plugged in")]

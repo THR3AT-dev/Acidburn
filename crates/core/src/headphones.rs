@@ -191,12 +191,28 @@ pub fn load(
     folder: &Path,
     sources: &[PathBuf],
     cancel: &CancelToken,
+    progress: impl FnMut(f64),
+) -> Result<(Vec<PathBuf>, usize)> {
+    let name = |source: &PathBuf| {
+        let name = source.file_name().and_then(|name| name.to_str());
+        name.unwrap_or_default().to_owned()
+    };
+    let names = sources.iter().map(name).collect();
+    load_as(folder, sources, names, cancel, progress)
+}
+
+/// Like [`load`], but the files get these names. All must have the same length: players go by
+/// the order on the drive, and a shorter name can end up in a gap before the others.
+pub fn load_as(
+    folder: &Path,
+    sources: &[PathBuf],
+    names: Vec<String>,
+    cancel: &CancelToken,
     mut progress: impl FnMut(f64),
 ) -> Result<(Vec<PathBuf>, usize)> {
     let mut marker = Marker::read(folder)?.ok_or(Error::HeadphonesNotFound)?;
     let real = |path: &Path| fs::canonicalize(path).map_err(Error::io(path));
     let real_folder = real(folder)?;
-    let mut names = Vec::new();
     let mut total = 0;
     for source in sources {
         match fs::metadata(source) {
@@ -207,8 +223,6 @@ pub fn load(
         if real(source)?.parent() == Some(&real_folder) {
             return Err(Error::AlreadyOnHeadphones);
         }
-        let name = source.file_name().and_then(|name| name.to_str());
-        names.push(name.unwrap_or_default().to_owned());
     }
 
     // Case is ignored, as it is on FAT.
