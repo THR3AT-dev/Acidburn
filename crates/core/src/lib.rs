@@ -3,6 +3,7 @@
 //! See `handover.md` for the design. [`App`] is the entry point for user interfaces.
 
 mod app;
+mod cancel;
 mod cleaner;
 mod error;
 mod exporter;
@@ -17,9 +18,10 @@ mod probe;
 mod state;
 mod time;
 
-pub use app::{App, BookStatus, Exported, Listing, MissingBook};
+pub use app::{App, BookRef, BookStatus, Exported, Listing, MissingBook};
+pub use cancel::CancelToken;
 pub use cleaner::{CleanOptions, Cleaned, CleanedFile};
-pub use error::{Error, Result};
+pub use error::{DatabaseError, Error, Result};
 pub use headphones::{Ejected, Headphones, Loaded};
 pub use options::{Ending, ExportOptions, Speed};
 pub use state::{Chunk, Settings};

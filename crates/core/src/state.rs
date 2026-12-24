@@ -287,6 +287,11 @@ impl Store {
         Ok(books)
     }
 
+    pub fn book_with_id(&self, id: i64) -> Result<Option<Book>> {
+        let query = format!("{SELECT_BOOK} WHERE id = ?1");
+        Ok(self.db.query_row(&query, [id], read_book).optional()?)
+    }
+
     /// The book whose place was changed last by the user: by an export, a correction, an undo
     /// or directly.
     pub fn current_book(&self) -> Result<Option<Book>> {

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::cancel::CancelToken;
 use crate::ffmpeg::{self, Tools};
 use crate::time::Length;
 use crate::{Error, Result};
@@ -16,16 +17,21 @@ pub struct Probe {
 }
 
 /// Reads tags and the length. Pass `known_duration` to skip measuring.
-pub fn probe(tools: &Tools, path: &Path, known_duration: Option<Length>) -> Result<Probe> {
-    let json = read(tools, path)?;
+pub fn probe(
+    tools: &Tools,
+    path: &Path,
+    known_duration: Option<Length>,
+    cancel: &CancelToken,
+) -> Result<Probe> {
+    let json = read(tools, path, cancel)?;
     let duration = match known_duration {
         Some(duration) => duration,
-        None if header_is_unreliable(path) => scan(tools, path)?,
+        None if header_is_unreliable(path) => scan(tools, path, cancel)?,
         None => json["format"]["duration"]
             .as_str()
             .and_then(|s| s.parse::<f64>().ok())
             .map(|seconds| Length::from_ms((seconds * 1000.0).round() as u64))
-            .map_or_else(|| scan(tools, path), Ok)?,
+            .map_or_else(|| scan(tools, path, cancel), Ok)?,
     };
     if duration == Length::ZERO {
         return Err(unreadable(path, "it is empty".into()));
@@ -38,8 +44,8 @@ pub fn probe(tools: &Tools, path: &Path, known_duration: Option<Length>) -> Resu
 }
 
 /// Reads just the album tag, on one line, which is much faster than measuring.
-pub fn album(tools: &Tools, path: &Path) -> Result<Option<String>> {
-    let json = read(tools, path)?;
+pub fn album(tools: &Tools, path: &Path, cancel: &CancelToken) -> Result<Option<String>> {
+    let json = read(tools, path, cancel)?;
     let album = tag(&json, &["album"]).unwrap_or_default();
     let words: Vec<_> = album
         .split(|c: char| c.is_whitespace() || c.is_control())
@@ -56,7 +62,7 @@ fn unreadable(path: &Path, reason: String) -> Error {
 }
 
 /// Asks ffprobe for the tags and the length in the header.
-fn read(tools: &Tools, path: &Path) -> Result<Value> {
+fn read(tools: &Tools, path: &Path, cancel: &CancelToken) -> Result<Value> {
     let mut command = tools.ffprobe();
     command
         .args(["-select_streams", "a:0"])
@@ -66,7 +72,7 @@ fn read(tools: &Tools, path: &Path) -> Result<Value> {
         ])
         .args(["-of", "json"])
         .arg(path);
-    let json = ffmpeg::output(command).map_err(|e| match e {
+    let json = ffmpeg::output(command, cancel).map_err(|e| match e {
         Error::Ffmpeg(reason) => unreadable(path, reason),
         other => other,
     })?;
@@ -84,13 +90,13 @@ fn header_is_unreliable(path: &Path) -> bool {
 }
 
 /// Measures a file by adding up every packet, without decoding them.
-pub fn scan(tools: &Tools, path: &Path) -> Result<Length> {
+pub fn scan(tools: &Tools, path: &Path, cancel: &CancelToken) -> Result<Length> {
     let mut command = tools.ffmpeg();
     command
         .args(["-progress", "pipe:1", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-c", "copy", "-f", "null", "-"]);
-    ffmpeg::run_with_progress(command, |_| ())
+    ffmpeg::run_with_progress(command, cancel, |_| ())
 }
 
 /// Reads tags like `3` or `3/12`.

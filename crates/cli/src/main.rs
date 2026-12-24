@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 use acidburn_core::{
-    App, CleanOptions, Ejected, Ending, Error, ExportOptions, Length, Position, Speed,
+    App, BookRef, CancelToken, CleanOptions, Ejected, Ending, Error, ExportOptions, Length,
+    Position, Speed,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -163,7 +164,7 @@ fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("Error: {e}");
+            eprintln!("Error: {e}{}", advice(&*e));
             ExitCode::FAILURE
         }
     }
@@ -256,7 +257,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             }
         }
         Command::Set { book, position } => {
-            let status = app.set_position(&book, position, measuring)?;
+            let status = app.set_position(book.as_str(), position, measuring)?;
             println!(
                 "{}: now at {} of {}",
                 status.title, status.position, status.total
@@ -273,8 +274,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             };
             let mut options = app.settings()?.export;
             export.apply(&mut options);
+            // Ctrl+C ends the whole program, so there is nothing to cancel.
+            let cancel = CancelToken::new();
             let result = with_progress("Exporting", |progress| {
-                app.export_next(book.as_deref(), length, &options, measuring, progress)
+                let book = book.as_deref();
+                app.export_next(book, length, &options, &cancel, measuring, progress)
             });
             let exported = result.map_err(|e| match e {
                 Error::NoDefaultLength => {
@@ -372,7 +376,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
                 include_last: all,
                 dry_run,
             };
-            let cleaned = app.clean(book.as_deref(), options)?;
+            let cleaned = app.clean(book.as_deref().map(BookRef::Named), options)?;
             let (deleted, freed) = if dry_run {
                 ("Would delete", "would free")
             } else {
@@ -438,6 +442,26 @@ fn book_or_length(
         )
         .into()),
         (Err(e), _) => Err(e.into()),
+    }
+}
+
+/// What to type after an error that any command can have. The errors that need to know the
+/// command are dealt with where it runs.
+fn advice(error: &(dyn StdError + 'static)) -> String {
+    match error.downcast_ref() {
+        Some(Error::NoHomeFolder) => {
+            ". Set ACIDBURN_DATA_DIR to a folder for the saved data".into()
+        }
+        Some(Error::NotConfigured(_)) => {
+            ". Run `acidburn config --library <folder> --output <folder>`".into()
+        }
+        Some(Error::NoSuchBook(_)) => ". Run `acidburn list` to see your books".into(),
+        Some(Error::Finished(_)) => ". Use `acidburn set` to go back".into(),
+        Some(Error::FilesChanged { position, .. }) => format!(
+            ". If it is still right, confirm it with `acidburn set <book> {position}`. Otherwise \
+             set the right place the same way. Then try again"
+        ),
+        _ => String::new(),
     }
 }
 

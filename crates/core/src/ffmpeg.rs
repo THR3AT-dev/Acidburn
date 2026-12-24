@@ -3,7 +3,10 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
+use crate::cancel::CancelToken;
 use crate::options::Speed;
 use crate::planner::Segment;
 use crate::time::Length;
@@ -17,6 +20,9 @@ pub const INSTALL_HELP: &str = "Install FFmpeg with `brew install ffmpeg`.";
 #[cfg(not(any(windows, target_os = "macos")))]
 pub const INSTALL_HELP: &str = "Install FFmpeg with your package manager, for example `sudo apt install ffmpeg` \
      or `sudo pacman -S ffmpeg`.";
+
+/// How often to look for a cancellation while a process has nothing to say.
+const CANCEL_CHECK: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -119,21 +125,42 @@ fn missing(program: &Path, source: std::io::Error) -> Error {
 }
 
 /// Runs a command to completion and returns its standard output.
-pub fn output(mut command: Command) -> Result<Vec<u8>> {
-    let output = command
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| missing(Path::new(command.get_program()), e))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(failure(&output.stderr))
-    }
+pub fn output(command: Command, cancel: &CancelToken) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    run(command, cancel, |line| output.extend(line))?;
+    Ok(output)
 }
 
 /// Runs ffmpeg, reporting how much audio it has written.
 /// Returns the final amount.
-pub fn run_with_progress(mut command: Command, mut progress: impl FnMut(Length)) -> Result<Length> {
+pub fn run_with_progress(
+    command: Command,
+    cancel: &CancelToken,
+    mut progress: impl FnMut(Length),
+) -> Result<Length> {
+    let mut written = Length::ZERO;
+    run(command, cancel, |line| {
+        if let Ok(line) = std::str::from_utf8(&line)
+            && let Some(us) = line.strip_prefix("out_time_us=")
+            && let Ok(us) = us.trim().parse::<u64>()
+        {
+            written = Length::from_ms((us + 500) / 1000);
+            progress(written);
+        }
+    })?;
+    Ok(written)
+}
+
+/// Runs a command, passing on its standard output line by line. The lines keep their ends, so
+/// that together they are the whole output, even if it is not text.
+///
+/// If `cancel` is used, the process is gone when this returns.
+fn run(
+    mut command: Command,
+    cancel: &CancelToken,
+    mut received: impl FnMut(Vec<u8>),
+) -> Result<()> {
+    cancel.check()?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -148,20 +175,36 @@ pub fn run_with_progress(mut command: Command, mut progress: impl FnMut(Length))
         let _ = stderr.read_to_end(&mut buffer);
         buffer
     });
+    // And not on this thread, which would not notice `cancel` while waiting for output.
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        loop {
+            let mut line = Vec::new();
+            match stdout.read_until(b'\n', &mut line) {
+                Ok(1..) if sender.send(line).is_ok() => {}
+                _ => break,
+            }
+        }
+    });
 
-    let mut written = Length::ZERO;
-    for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) {
-        if let Some(us) = line.strip_prefix("out_time_us=")
-            && let Ok(us) = us.trim().parse::<u64>()
-        {
-            written = Length::from_ms((us + 500) / 1000);
-            progress(written);
+    loop {
+        if cancel.is_cancelled() {
+            // It may have ended by itself just now, which is as good.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Cancelled);
+        }
+        match lines.recv_timeout(CANCEL_CHECK) {
+            Ok(line) => received(line),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     let status = child.wait().map_err(|e| Error::Ffmpeg(e.to_string()))?;
     let errors = errors.join().unwrap_or_default();
     if status.success() {
-        Ok(written)
+        Ok(())
     } else {
         Err(failure(&errors))
     }
@@ -176,4 +219,45 @@ fn failure(stderr: &[u8]) -> Error {
     } else {
         tail
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_stops_a_process_that_would_never_end() {
+        // Without `-progress`, it prints nothing that could wake us up.
+        let mut command = Tools::locate().ffmpeg();
+        command.args(["-re", "-f", "lavfi", "-i", "anullsrc", "-f", "null", "-"]);
+        let cancel = CancelToken::new();
+        let other = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.cancel();
+        });
+        assert!(matches!(output(command, &cancel), Err(Error::Cancelled)));
+        canceller.join().unwrap();
+    }
+
+    #[test]
+    fn output_is_passed_on_unchanged() {
+        let noise = || {
+            let mut command = Tools::locate().ffmpeg();
+            command.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anoisesrc=seed=1:d=2",
+                "-f",
+                "s16le",
+                "-",
+            ]);
+            command
+        };
+        let expected = noise().output().unwrap().stdout;
+        assert!(expected.contains(&b'\n') && !expected.ends_with(b"\n"));
+        let actual = output(noise(), &CancelToken::new()).unwrap();
+        assert!(actual == expected);
+    }
 }

@@ -199,6 +199,40 @@ fn the_book_and_the_length_can_be_left_out() {
 }
 
 #[test]
+fn errors_say_what_to_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let library = dir.path().join("library");
+    std::fs::create_dir_all(library.join("Dune")).unwrap();
+    make_tone(&library, "Dune/2.mp3");
+    let run = |args: &[&str]| stdout(&acidburn(&data, args));
+    let fail = |args: &[&str]| stderr(&acidburn(&data, args));
+    let out = dir.path().join("out");
+    let folders = [library.to_str().unwrap(), out.to_str().unwrap()];
+    run(&["config", "--library", folders[0], "--output", folders[1]]);
+
+    let text = fail(&["set", "emma", "0"]);
+    assert!(
+        text.contains("no book matches \"emma\". Run `acidburn list` to see your books"),
+        "{text}"
+    );
+    run(&["set", "dune", "5m"]);
+    let text = fail(&["next", "1m"]);
+    assert!(
+        text.contains("\"Dune\" is finished. Use `acidburn set` to go back"),
+        "{text}"
+    );
+    run(&["set", "dune", "2m"]);
+    make_tone(&library, "Dune/1.mp3");
+    let text = fail(&["next", "1m"]);
+    assert!(
+        text.contains("Nothing was exported. If it is still right, confirm it with")
+            && text.contains("`acidburn set <book> 0:02:00`"),
+        "{text}"
+    );
+}
+
+#[test]
 fn loads_the_last_workout_onto_the_headphones() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");

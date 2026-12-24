@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use acidburn_core::{
-    App, CleanOptions, Cleaned, Ending, Error, ExportOptions, Exported, Length, MissingBook,
-    Position, Settings, Speed,
+    App, BookRef, CancelToken, CleanOptions, Cleaned, Ending, Error, ExportOptions, Exported,
+    Length, MissingBook, Position, Settings, Speed,
 };
 use tempfile::TempDir;
 
@@ -53,13 +53,16 @@ impl Setup {
             Some(book),
             Some(Length::from_ms(ms)),
             options,
+            &CancelToken::new(),
             |_| (),
             |_| (),
         )
     }
 
     fn clean(&mut self, book: Option<&str>) -> Cleaned {
-        self.app.clean(book, CleanOptions::default()).unwrap()
+        self.app
+            .clean(book.map(BookRef::Named), CleanOptions::default())
+            .unwrap()
     }
 
     /// The names of the files in the output folder, sorted.
@@ -253,6 +256,69 @@ fn undo_and_listened_correct_the_position() {
 }
 
 #[test]
+fn a_cancelled_export_stops_and_can_be_repeated() {
+    let mut setup = Setup::new(&fixtures());
+    setup.next("art of war", 5_000).unwrap();
+    let before = setup.outputs();
+    // Long enough to take a while, and in parts, so that some are complete.
+    let length = Length::from_ms(60 * MINUTE);
+    let options = ExportOptions {
+        part_length: Some(Length::from_ms(10 * MINUTE)),
+        ..EXACT
+    };
+
+    let cancel = CancelToken::new();
+    let mut last = 0.0;
+    let result = setup.app.export_next(
+        BookRef::Current,
+        Some(length),
+        &options,
+        &cancel,
+        |_| (),
+        |done| {
+            last = done;
+            if done > 0.3 {
+                cancel.cancel();
+            }
+        },
+    );
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!((0.3..1.0).contains(&last), "{last}");
+    assert_eq!(setup.outputs(), before);
+    assert_eq!(setup.position("The Art of War"), 5_000);
+
+    let exported = setup.next_with("art of war", 20 * MINUTE, &options);
+    let chunk = exported.unwrap().chunk;
+    assert_eq!((chunk.number, chunk.files.len()), (2, 2));
+}
+
+#[test]
+fn an_export_can_be_cancelled_before_it_writes_anything() {
+    let mut setup = Setup::new(&fixtures());
+    let mut export = |cancel: &CancelToken, cancel_when_measuring: bool| {
+        let measuring = |_: &str| {
+            if cancel_when_measuring {
+                cancel.cancel();
+            }
+        };
+        let length = Some(Length::from_ms(5_000));
+        let book = "art of war";
+        setup
+            .app
+            .export_next(book, length, &EXACT, cancel, measuring, |_| ())
+    };
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert!(matches!(export(&cancelled, false), Err(Error::Cancelled)));
+    let result = export(&CancelToken::new(), true);
+    assert!(matches!(result, Err(Error::Cancelled)));
+    // Neither left anything behind that gets in the way.
+    let exported = export(&CancelToken::new(), false).unwrap();
+    assert_eq!(exported.chunk.number, 1);
+    assert_eq!(setup.position("The Art of War"), 5_000);
+}
+
+#[test]
 fn a_failed_export_keeps_the_position_and_leaves_no_files() {
     let library = tempfile::tempdir().unwrap();
     let book = library.path().join("Book.mp3");
@@ -351,11 +417,13 @@ fn stops_until_the_place_is_confirmed_when_the_files_change() {
     assert_eq!(chunk.start.as_ms(), 13_000);
 
     // A book that disappears keeps its place.
+    let id = setup.app.list(|_| ()).unwrap().books[0].id;
     std::fs::rename(library.path().join("Book"), library.path().join(".gone")).unwrap();
     let listing = setup.app.list(|_| ()).unwrap();
     assert_eq!(
         listing.missing,
         [MissingBook {
+            id,
             title: "Book".to_owned(),
             position: Position::from_ms(16_000),
             is_current: true,
@@ -478,6 +546,7 @@ fn a_split_workout_plays_like_one_file() {
                 part_length: Some(Length::from_ms(MINUTE)),
                 ..EXACT
             },
+            &CancelToken::new(),
             |_| (),
             |done| progress.push(done),
         )
@@ -746,14 +815,17 @@ fn books_with_the_same_name_can_each_be_used() {
     assert_eq!(listed, ["CD1 (Series A)", "CD1 (Series B)"]);
     for (title, total) in listed.iter().zip([20_000, 30_000]) {
         let start = Position::from_ms(1_000);
-        let status = setup.app.set_position(title, start, |_| ()).unwrap();
+        let status = setup
+            .app
+            .set_position(title.as_str(), start, |_| ())
+            .unwrap();
         assert!(status.total.as_ms().abs_diff(total) < 100);
         assert_eq!(status.title, *title);
         assert_eq!(setup.next(title, 5_000).unwrap().title, *title);
         let heard = Length::from_ms(2_000);
-        let (shown, position) = setup.app.listened(Some(title), heard).unwrap();
+        let (shown, position) = setup.app.listened(title.as_str(), heard).unwrap();
         assert_eq!((shown, position.as_ms()), (title.clone(), 3_000));
-        assert_eq!(setup.app.undo(Some(title)).unwrap().0, *title);
+        assert_eq!(setup.app.undo(title.as_str()).unwrap().0, *title);
         assert_eq!(setup.position(title), 1_000);
     }
 
@@ -818,6 +890,7 @@ fn a_place_in_a_disc_is_not_given_to_the_joined_book() {
     assert_eq!(listing.books[0].title, "Book");
     assert_eq!(listing.books[0].position, Position::START);
     let kept = MissingBook {
+        id: listing.missing[0].id,
         title: "CD1".to_owned(),
         position: Position::from_ms(5_000),
         is_current: true,
@@ -1030,7 +1103,7 @@ fn clean_can_be_limited_to_one_book() {
     assert_eq!(cleaned_names(&cleaned), names[..1]);
     assert_eq!(setup.outputs(), names[1..]);
     assert!(matches!(
-        setup.app.clean(Some("three"), ALL),
+        setup.app.clean(Some(BookRef::Named("three")), ALL),
         Err(Error::NoSuchBook(_))
     ));
 
@@ -1098,7 +1171,10 @@ fn clean_reports_a_file_that_it_may_not_delete() {
 /// Exports from the current book.
 fn next_current(setup: &mut Setup, ms: Option<u64>) -> Result<Exported, Error> {
     let length = ms.map(Length::from_ms);
-    setup.app.export_next(None, length, &EXACT, |_| (), |_| ())
+    let cancel = CancelToken::new();
+    setup
+        .app
+        .export_next(None, length, &EXACT, &cancel, |_| (), |_| ())
 }
 
 fn current_titles(setup: &mut Setup) -> Vec<String> {
@@ -1173,7 +1249,10 @@ fn the_default_length_is_used_when_none_is_given() {
         speed: Speed::from_percent(150).unwrap(),
         ..EXACT
     };
-    let next = setup.app.export_next(None, None, &fast, |_| (), |_| ());
+    let cancel = CancelToken::new();
+    let next = setup
+        .app
+        .export_next(None, None, &fast, &cancel, |_| (), |_| ());
     let chunk = next.unwrap().chunk;
     assert_eq!(chunk.end.as_ms(), 20_000);
     assert_eq!(chunk.listening_time().as_ms(), 10_000);
@@ -1238,6 +1317,7 @@ fn a_moved_book_stays_current() {
         None,
         Some(Length::from_ms(3_000)),
         &EXACT,
+        &CancelToken::new(),
         |title| measured.push(title.to_owned()),
         |_| (),
     );
@@ -1269,4 +1349,70 @@ fn a_current_book_that_needs_checking_is_not_exported() {
     let same = Position::from_ms(3_000);
     setup.app.set_position("book", same, |_| ()).unwrap();
     assert!(next_current(&mut setup, Some(3_000)).is_ok());
+}
+
+#[test]
+fn books_can_be_found_by_id() {
+    let library = tempfile::tempdir().unwrap();
+    // The name of one is part of the other's.
+    make_tone(library.path(), "One.mp3", 20, &[]);
+    make_tone(library.path(), "One more.mp3", 30, &[]);
+    let mut setup = Setup::new(library.path());
+    let books = setup.app.list(|_| ()).unwrap().books;
+    let book = books.iter().find(|book| book.title == "One more").unwrap();
+    let id = BookRef::Id(book.id);
+    let next = |setup: &mut Setup, id| {
+        let length = Some(Length::from_ms(5_000));
+        let cancel = CancelToken::new();
+        setup
+            .app
+            .export_next(id, length, &EXACT, &cancel, |_| (), |_| ())
+    };
+
+    let start = Position::from_ms(2_000);
+    let status = setup.app.set_position(id, start, |_| ()).unwrap();
+    assert_eq!((status.id, status.title.as_str()), (book.id, "One more"));
+    let exported = next(&mut setup, id).unwrap();
+    assert_eq!(
+        (exported.title.as_str(), exported.chunk.start),
+        ("One more", start)
+    );
+    // From here on, the other book is the current one each time.
+    setup.next("one", 5_000).unwrap();
+    let heard = Length::from_ms(1_000);
+    assert_eq!(setup.app.listened(id, heard).unwrap().0, "One more");
+
+    // It is followed to a new place.
+    let rename = |from: &str, to: &str| {
+        std::fs::rename(library.path().join(from), library.path().join(to)).unwrap();
+    };
+    setup.next("one", 5_000).unwrap();
+    rename("One more.mp3", "Moved.mp3");
+    let exported = next(&mut setup, id).unwrap();
+    assert_eq!(exported.title, "Moved");
+    assert_eq!(exported.chunk.start.as_ms(), 3_000);
+
+    // Without its files, it can only be corrected and cleaned.
+    rename("Moved.mp3", ".gone");
+    let missing = setup.app.list(|_| ()).unwrap().missing;
+    assert_eq!(BookRef::Id(missing[0].id), id);
+    setup.next("one", 5_000).unwrap();
+    assert!(matches!(next(&mut setup, id), Err(Error::BookMissing(title)) if title == "Moved"));
+    assert_eq!(setup.app.undo(id).unwrap().0, "Moved");
+    assert_eq!(setup.app.undo(id).unwrap().0, "Moved");
+    let cleaned = setup.app.clean(Some(id), CleanOptions::default()).unwrap();
+    assert_eq!(
+        (cleaned.title.as_deref(), cleaned.files.len()),
+        (Some("Moved"), 2)
+    );
+
+    let unknown = BookRef::Id(i64::MAX);
+    assert!(matches!(
+        next(&mut setup, unknown),
+        Err(Error::UnknownBook(_))
+    ));
+    assert!(matches!(
+        setup.app.undo(unknown),
+        Err(Error::UnknownBook(_))
+    ));
 }
