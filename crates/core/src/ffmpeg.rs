@@ -225,19 +225,41 @@ fn failure(stderr: &[u8]) -> Error {
 mod tests {
     use super::*;
 
+    /// The program that was started can be a small launcher for the real ffmpeg, as with
+    /// Chocolatey on Windows, which must not live on.
     #[test]
     fn cancelling_stops_a_process_that_would_never_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("endless.wav");
         // Without `-progress`, it prints nothing that could wake us up.
         let mut command = Tools::locate().ffmpeg();
-        command.args(["-re", "-f", "lavfi", "-i", "anullsrc", "-f", "null", "-"]);
+        command.args([
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc",
+            "-flush_packets",
+            "1",
+        ]);
+        command.arg(&file);
+        let size = || std::fs::read(&file).map_or(0, |bytes| bytes.len());
+
         let cancel = CancelToken::new();
-        let other = cancel.clone();
-        let canceller = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            other.cancel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = std::time::Instant::now();
+                while size() < 10_000 && start.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                cancel.cancel();
+            });
+            assert!(matches!(output(command, &cancel), Err(Error::Cancelled)));
         });
-        assert!(matches!(output(command, &cancel), Err(Error::Cancelled)));
-        canceller.join().unwrap();
+        let written = size();
+        assert!(written >= 10_000, "it never started");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(size(), written, "it is still running");
     }
 
     #[test]
