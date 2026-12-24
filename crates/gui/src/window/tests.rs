@@ -181,3 +181,70 @@ fn closing_the_window_cancels_and_waits() {
     assert_eq!(after.unwrap().position, before.position);
     assert_eq!(songs(dir.path()), 0);
 }
+
+#[test]
+fn music_goes_on_the_headphones_and_the_book_stays_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    set_up(dir.path());
+    let mut harness = open(dir.path());
+    let before = harness.state().chosen().unwrap();
+    click(&mut harness, "Music");
+    screenshot(&mut harness, "music-new");
+    harness.get_by_label("Open settings");
+    assert!(harness.query_by_label("Send to Headphones").is_none());
+
+    // The recordings are about 10 minutes long, like very slow songs.
+    let music = dir.path().join("music");
+    let songs_from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/librivox")
+        .join(BOOK);
+    let files: Vec<_> = std::fs::read_dir(songs_from)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    for (playlist, count) in [("Easy pace", 2), ("Leg day", 1), ("Long run", files.len())] {
+        let folder = music.join(playlist);
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in &files[..count] {
+            std::fs::copy(file, folder.join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    click(&mut harness, "Open settings");
+    let Screen::Settings(draft) = &mut harness.state_mut().screen else {
+        panic!("it should open the settings");
+    };
+    draft.settings.music_dir = Some(music);
+    harness.run_steps(3);
+    screenshot(&mut harness, "music-settings");
+    click(&mut harness, "Save");
+
+    click(&mut harness, "Long run");
+    click(&mut harness, "30 minutes");
+    screenshot(&mut harness, "music");
+    click(&mut harness, "Send to Headphones");
+    screenshot(&mut harness, "music-ready");
+    let message = harness.state().message.as_ref().unwrap();
+    assert!(!message.is_problem, "{}", message.text);
+    let sent = songs(dir.path());
+    assert!((4..files.len()).contains(&sent), "{sent}");
+
+    // Something else that was put there by hand.
+    let own = dir.path().join("headphones/My own.mp3");
+    std::fs::write(&own, "mine").unwrap();
+    click(&mut harness, "Leg day");
+    click(&mut harness, "Send to Headphones");
+    screenshot(&mut harness, "others");
+    click(&mut harness, "Cancel");
+    assert_eq!(songs(dir.path()), sent + 1);
+    click(&mut harness, "Send to Headphones");
+    assert!(own.is_file());
+    click(&mut harness, "Delete and send");
+    assert!(!own.exists());
+    let message = &harness.state().message.as_ref().unwrap().text;
+    assert!(message.contains("the whole playlist"), "{message}");
+    assert_eq!(songs(dir.path()), 1);
+
+    click(&mut harness, "Audiobook");
+    let after = harness.state().chosen().unwrap();
+    assert_eq!((after.id, after.position), (before.id, before.position));
+}

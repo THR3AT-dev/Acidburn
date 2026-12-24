@@ -154,10 +154,10 @@ pub fn name_in_path(path: &Path) -> Option<&str> {
 
 /// A folder for unfinished files, inside the output folder so that they can be renamed out of
 /// it. Removes itself and whatever is still in it.
-struct TempDir(PathBuf);
+pub struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(output_dir: &Path) -> Result<Self> {
+    pub fn new(output_dir: &Path) -> Result<Self> {
         // Unique across processes and across exports within this one.
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -167,6 +167,10 @@ impl TempDir {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).map_err(Error::io(&path))?;
         Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 }
 
@@ -183,7 +187,7 @@ impl Drop for TempDir {
 }
 
 /// Cleans up after exports that were killed. Recent files may still be in use.
-fn remove_abandoned(dir: &Path) {
+pub fn remove_abandoned(dir: &Path) {
     let day_ago = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();

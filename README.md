@@ -31,9 +31,12 @@ Start `acidburn-gui`. The first time, it asks for:
 
 - **Audiobooks:** the folder with your books.
 - **Workouts:** where the files for your headphones are made.
+- **Music:** a folder with your music, if you want that too. You can also add it later.
 - **Headphones:** the drive they show up as when plugged in. You can also add them later.
 
 After that, choose a book and a length, and click **Send to Headphones**. It makes the next part, copies it, checks the copy and ejects the headphones. On Windows, eject them yourself.
+
+The headphones are emptied each time, so only the new workout is on them. If they have files that Acidburn did not put there, it shows them and asks before deleting them. Hidden files and those of the system, such as `System Volume Information`, always stay.
 
 Your place in the book only moves if the workout gets to the headphones. If you cancel, or the cable comes loose, you can simply try again.
 
@@ -41,6 +44,16 @@ Your place in the book only moves if the workout gets to the headphones. If you 
 - **Send it again** copies the last workout once more, without moving your place.
 - **Only make the file** leaves the workout in the Workouts folder. This does move your place.
 - **Settings** also has the playback speed, splitting, and deleting old workouts. [Options](#options) explains them.
+
+### Music
+
+Click **Music** to take songs instead of a book. Each folder of songs in your music folder is a playlist, and songs in no folder are one playlist together.
+
+Songs are shuffled each time. You get enough for the length you choose, plus one more, so the music does not stop before you do. A playlist that is too short goes on once, and Acidburn tells you.
+
+Music replaces the workout on your headphones, but your place in every book stays where it is. Songs that are not MP3s are converted for the headphones. Your own files are never changed. The command line cannot load music.
+
+### Sharing with the command line
 
 The window and the command line share your books, places and settings.
 
@@ -98,10 +111,11 @@ From then on, after each `acidburn next`:
 ```sh
 acidburn load                  # the last workout of the current book
 acidburn load dune             # of another book
+acidburn load --delete-others  # also delete files that Acidburn did not put there
 acidburn load --no-eject       # leave them connected
 ```
 
-`load` removes the workout it loaded before, copies the new one, reads it back to check it, and ejects the headphones. On Windows, eject them yourself. Files that `load` did not put there, such as your music, are left alone.
+`load` removes the workout that was on them, copies the new one, reads it back to check it, and ejects the headphones. On Windows, eject them yourself. If there are files that Acidburn did not put there, `load` lists them and changes nothing, unless you add `--delete-others`.
 
 Use `load` for split workouts instead of dragging the files. Many simple players ignore names and tags, and play files in the order they were written, which a file manager does not promise to keep.
 

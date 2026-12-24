@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::headphones::OtherFile;
 use crate::time::{Length, Position};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -67,17 +68,30 @@ pub enum Error {
     WrongLength { expected: Length, actual: Length },
     #[error("{}: this folder is missing. If it is on a drive, connect it and try again", .0.display())]
     MissingFolder(PathBuf),
+    #[error("this playlist is not in the music folder any more")]
+    PlaylistMissing,
+    #[error("none of the songs in \"{0}\" could be read")]
+    NoSongs(String),
+    #[error("{} is gone. The headphones were not changed", .0.display())]
+    SongGone(PathBuf),
     #[error("no headphones are set up yet")]
     NoHeadphones,
     #[error("the headphones were not found. Check that they are plugged in")]
     HeadphonesNotFound,
     #[error("{} is gone, so there is nothing to load. The headphones were not changed", .0.display())]
     ExportGone(PathBuf),
+    /// They have to be approved before they are deleted.
+    #[error(
+        "there are files on the headphones that Acidburn did not put there: {}. The headphones \
+         were not changed",
+        .0.iter().map(|file| file.path.as_str()).collect::<Vec<_>>().join("; ")
+    )]
+    OtherFiles(Vec<OtherFile>),
     #[error("this workout was exported straight to the headphones, so it is already there")]
     AlreadyOnHeadphones,
     #[error(
-        "{} is already there, but it is a different file that Acidburn did not load. Move or \
-         delete it first. The headphones were not changed",
+        "{} is already there, and Acidburn cannot replace it. Move or delete it first. The \
+         headphones were not changed",
         .0.display()
     )]
     NameTaken(PathBuf),
