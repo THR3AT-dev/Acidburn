@@ -1,4 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#9333ea"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">A</text>
+  <title>Acidburn</title>
+  <defs>
+    <linearGradient id="acid" gradientUnits="userSpaceOnUse" x1="0" y1="12" x2="0" y2="60">
+      <stop offset="0" stop-color="#eaff3d"/>
+      <stop offset="0.5" stop-color="#7dff2a"/>
+      <stop offset="1" stop-color="#00d95a"/>
+    </linearGradient>
+    <pattern id="scan" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect y="3" width="4" height="1" fill="#05070d" opacity="0.2"/>
+    </pattern>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#0b0d17"/>
+  <g shape-rendering="crispEdges">
+    <!-- skull, dripping acid -->
+    <path fill="url(#acid)" d="M22 12h20v2h-20zM18 14h28v2h-28zM16 16h32v2h-32zM14 18h36v2h-36zM12 20h40v2h-40zM12 22h40v2h-40zM12 24h40v2h-40zM12 26h4v2h-4zM24 26h16v2h-16zM48 26h4v2h-4zM12 28h2v2h-2zM26 28h12v2h-12zM50 28h2v2h-2zM12 30h2v2h-2zM26 30h12v2h-12zM50 30h2v2h-2zM12 32h2v2h-2zM26 32h12v2h-12zM50 32h2v2h-2zM12 34h2v2h-2zM26 34h4v2h-4zM34 34h4v2h-4zM50 34h2v2h-2zM12 36h4v2h-4zM24 36h6v2h-6zM34 36h6v2h-6zM48 36h4v2h-4zM12 38h16v2h-16zM36 38h16v2h-16zM14 40h14v2h-14zM36 40h14v2h-14zM18 42h28v2h-28zM18 44h28v2h-28zM18 46h4v2h-4zM24 46h4v2h-4zM30 46h4v2h-4zM36 46h4v2h-4zM42 46h4v2h-4zM18 48h4v2h-4zM24 48h4v2h-4zM30 48h4v2h-4zM36 48h4v2h-4zM42 48h4v2h-4zM18 50h4v2h-4zM24 50h4v2h-4zM30 50h4v2h-4zM36 50h4v2h-4zM42 50h4v2h-4zM18 52h4v2h-4zM36 52h4v2h-4zM18 54h4v2h-4zM36 54h4v2h-4zM36 58h4v2h-4z"/>
+    <!-- headphones -->
+    <path fill="#ff2bd6" d="M22 6h20v2h-20zM16 8h32v2h-32zM12 10h10v2h-10zM42 10h10v2h-10zM10 12h6v2h-6zM48 12h6v2h-6zM8 14h6v2h-6zM50 14h6v2h-6zM8 16h4v2h-4zM52 16h4v2h-4zM6 18h4v2h-4zM54 18h4v2h-4zM6 20h4v2h-4zM54 20h4v2h-4zM6 22h4v2h-4zM54 22h4v2h-4zM2 24h8v2h-8zM54 24h8v2h-8zM2 26h8v2h-8zM54 26h8v2h-8zM2 28h8v2h-8zM54 28h8v2h-8zM2 30h8v2h-8zM54 30h8v2h-8zM2 32h8v2h-8zM54 32h8v2h-8zM2 34h8v2h-8zM54 34h8v2h-8zM2 36h8v2h-8zM54 36h8v2h-8zM2 38h8v2h-8zM54 38h8v2h-8zM4 40h6v2h-6zM54 40h6v2h-6z"/>
+    <!-- shell prompt in the eye sockets -->
+    <path fill="#00e5ff" d="M16 26h4v2h-4zM18 28h4v2h-4zM20 30h4v2h-4zM18 32h4v2h-4zM40 32h8v2h-8zM16 34h4v2h-4zM40 34h8v2h-8z"/>
+  </g>
+  <!-- CRT scanlines -->
+  <rect width="64" height="64" rx="14" fill="url(#scan)"/>
 </svg>
