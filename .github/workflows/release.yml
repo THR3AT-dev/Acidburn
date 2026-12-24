@@ -107,6 +107,8 @@ jobs:
         run: |
           # The tests themselves need more of FFmpeg than Acidburn does.
           choco install ffmpeg -y --no-progress
+          export ACIDBURN_TEST_FFMPEG=$(cygpath -w "$(command -v ffmpeg)")
+          echo "$ACIDBURN_TEST_FFMPEG"
           test=$(cargo test -p acidburn-core --test export --locked --no-run --message-format=json |
             jq -r 'select(.executable != null and .target.name == "export") | .executable')
           cp ffmpeg/*.exe "$(dirname "$test")/"

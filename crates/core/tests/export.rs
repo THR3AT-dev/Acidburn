@@ -86,8 +86,14 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/librivox")
 }
 
+/// For what the tests do themselves. When the app is tested with its own small FFmpeg, that one
+/// is next to the tests, where Windows finds it before the one on `PATH`.
+fn full_ffmpeg() -> std::ffi::OsString {
+    std::env::var_os("ACIDBURN_TEST_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
+}
+
 fn ffmpeg(args: &[&str]) {
-    let status = Command::new("ffmpeg")
+    let status = Command::new(full_ffmpeg())
         .args(["-v", "error", "-nostdin", "-y"])
         .args(args)
         .status()
@@ -97,7 +103,7 @@ fn ffmpeg(args: &[&str]) {
 
 /// Decodes a whole file.
 fn decode(path: &Path) -> Vec<f32> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(full_ffmpeg())
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-ac", "1", "-ar", &RATE.to_string()])
