@@ -121,3 +121,7 @@ Only files that Acidburn exported are deleted. Copies on your headphones are not
 Your audiobooks are never changed. Copy-protected Audible files are not supported.
 
 See [handover.md](handover.md) for the design, the current state and next steps, and [Plan.md](Plan.md) for the original research.
+
+## License
+
+[MIT](LICENSE). The recordings in `fixtures/librivox/` are in the public domain: see [SOURCES.md](fixtures/librivox/SOURCES.md).
