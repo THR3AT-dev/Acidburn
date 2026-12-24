@@ -3,6 +3,7 @@
 //! See `Plan.md` for the design. [`App`] is the entry point for user interfaces.
 
 mod app;
+mod cleaner;
 mod error;
 mod exporter;
 mod ffmpeg;
@@ -16,6 +17,7 @@ mod state;
 mod time;
 
 pub use app::{App, BookStatus, Exported, Listing};
+pub use cleaner::{CleanOptions, Cleaned, CleanedFile};
 pub use error::{Error, Result};
 pub use options::{Ending, ExportOptions, Speed};
 pub use state::{Chunk, Settings};

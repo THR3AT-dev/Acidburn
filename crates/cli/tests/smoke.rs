@@ -72,6 +72,24 @@ fn remembers_the_place_between_runs() {
         1
     );
     assert!(run(&["config", "--split", "off"]).contains("Split:   off"));
+
+    assert!(run(&["undo", "art of war"]).contains("acidburn clean"));
+    let files = || std::fs::read_dir(&out).unwrap().count();
+    let before = files();
+    let text = run(&["clean", "art of war", "--dry-run"]);
+    assert_eq!(text.matches("Would delete ").count(), 3);
+    assert!(text.contains("The Art of War: 3 files, would free "));
+    assert_eq!(files(), before);
+    let text = run(&["clean"]);
+    assert_eq!(text.matches("Deleted ").count(), 3);
+    assert!(text.contains("3 files, freed ") && text.contains(" MB"));
+    assert_eq!(files(), before - 3);
+    assert!(run(&["clean"]).contains("nothing to delete"));
+    // The files that are left cannot be found.
+    std::fs::rename(&out, dir.path().join("elsewhere")).unwrap();
+    let output = acidburn(&data, &["clean", "--all"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("folder is missing"));
     assert!(
         !acidburn(&data, &["config", "--split", "5s"])
             .status

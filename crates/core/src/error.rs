@@ -52,6 +52,8 @@ pub enum Error {
     Unreadable { path: PathBuf, reason: String },
     #[error("the exported file is {actual} long instead of {expected}, so it was discarded")]
     WrongLength { expected: Length, actual: Length },
+    #[error("{}: this folder is missing. If it is on a drive, connect it and try again", .0.display())]
+    MissingFolder(PathBuf),
     #[error("the saved data was written by a newer version of Acidburn (format {0})")]
     NewerDatabase(usize),
     #[error("problem with the saved data: {0}")]

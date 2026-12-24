@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use acidburn_core::{App, Ending, ExportOptions, Length, Position, Result, Speed};
+use acidburn_core::{App, CleanOptions, Ending, ExportOptions, Length, Position, Result, Speed};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Cut audiobooks into workout-length MP3s and remember your place.
@@ -60,6 +60,17 @@ enum Command {
     Undo {
         /// Any part of the title or of its path in the library
         book: String,
+    },
+    /// Delete exported files, except those of each book's last chunk
+    Clean {
+        /// Any part of the title or of its path in the library. Leave it out for every book
+        book: Option<String>,
+        /// Also delete the last chunk's files
+        #[arg(long)]
+        all: bool,
+        /// Only show what would be deleted
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -127,7 +138,7 @@ impl FromStr for Toggle {
 
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("Error: {e}");
             ExitCode::FAILURE
@@ -135,7 +146,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<()> {
+fn run(command: Command) -> Result<ExitCode> {
     let mut app = App::open(std::env::var_os("ACIDBURN_DATA_DIR").map(PathBuf::from))?;
     let measuring = |title: &str| eprintln!("Measuring \"{title}\"...");
     match command {
@@ -256,10 +267,50 @@ fn run(command: Command) -> Result<()> {
         Command::Undo { book } => {
             let (title, chunk) = app.undo(&book)?;
             println!("{title}: back at {}", chunk.previous_position);
-            for file in &chunk.files {
-                println!("You can delete {}", file.display());
+            println!("Run `acidburn clean` to delete files you no longer need.");
+        }
+        Command::Clean { book, all, dry_run } => {
+            let options = CleanOptions {
+                include_last: all,
+                dry_run,
+            };
+            let cleaned = app.clean(book.as_deref(), options)?;
+            let (deleted, freed) = if dry_run {
+                ("Would delete", "would free")
+            } else {
+                ("Deleted", "freed")
+            };
+            for file in &cleaned.files {
+                println!("{deleted} {}", file.path.display());
+            }
+            let prefix = cleaned.title.as_ref().map(|title| format!("{title}: "));
+            let prefix = prefix.unwrap_or_default();
+            let count = cleaned.files.len();
+            if count > 0 {
+                let files = if count == 1 { "file" } else { "files" };
+                let space = size(cleaned.total_bytes());
+                println!("{prefix}{count} {files}, {freed} {space}");
+            } else if cleaned.failed.is_empty() {
+                println!("{prefix}nothing to delete");
+            }
+            for problem in &cleaned.failed {
+                eprintln!("Could not clean {problem}");
+            }
+            if !cleaned.failed.is_empty() {
+                return Ok(ExitCode::FAILURE);
             }
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn size(bytes: u64) -> String {
+    let bytes = bytes as f64;
+    if bytes >= 1e9 {
+        format!("{:.1} GB", bytes / 1e9)
+    } else if bytes >= 1e6 {
+        format!("{:.1} MB", bytes / 1e6)
+    } else {
+        format!("{:.0} KB", (bytes / 1e3).ceil())
+    }
 }

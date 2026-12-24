@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use acidburn_core::{
-    App, Ending, Error, ExportOptions, Exported, Length, Position, Settings, Speed,
+    App, CleanOptions, Cleaned, Ending, Error, ExportOptions, Exported, Length, Position, Settings,
+    Speed,
 };
 use tempfile::TempDir;
 
@@ -50,6 +51,20 @@ impl Setup {
     ) -> Result<Exported, Error> {
         self.app
             .export_next(book, Length::from_ms(ms), options, |_| (), |_| ())
+    }
+
+    fn clean(&mut self, book: Option<&str>) -> Cleaned {
+        self.app.clean(book, CleanOptions::default()).unwrap()
+    }
+
+    /// The names of the files in the output folder, sorted.
+    fn outputs(&self) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(self.dir.path().join("out"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     fn position(&mut self, title: &str) -> u64 {
@@ -867,4 +882,196 @@ fn different_books_never_share_an_output_file() {
     make_tone(library.path(), "z/1.mp3", 9, &["album=What?"]);
     let exported = setup.next("z", 2_000).unwrap();
     assert!(outputs.insert(output_name(&exported).to_lowercase()));
+}
+
+const ALL: CleanOptions = CleanOptions {
+    include_last: true,
+    dry_run: false,
+};
+
+fn file_names(files: &[PathBuf]) -> Vec<String> {
+    let name = |path: &PathBuf| path.file_name().unwrap().to_str().unwrap().to_owned();
+    files.iter().map(name).collect()
+}
+
+fn cleaned_names(cleaned: &Cleaned) -> Vec<String> {
+    assert!(cleaned.failed.is_empty(), "{:?}", cleaned.failed);
+    let paths: Vec<_> = cleaned.files.iter().map(|f| f.path.clone()).collect();
+    file_names(&paths)
+}
+
+/// A library with two five-minute books.
+fn two_books() -> (TempDir, Setup) {
+    let library = tempfile::tempdir().unwrap();
+    make_tone(library.path(), "One.mp3", 300, &[]);
+    make_tone(library.path(), "Two.mp3", 300, &[]);
+    let setup = Setup::new(library.path());
+    (library, setup)
+}
+
+#[test]
+fn clean_keeps_only_the_last_chunk_and_the_history() {
+    let (_library, mut setup) = two_books();
+    let split = ExportOptions {
+        part_length: Some(Length::from_ms(MINUTE)),
+        ..EXACT
+    };
+    let first = setup.next_with("one", 2 * MINUTE, &split).unwrap().chunk;
+    let second = setup.next_with("one", 2 * MINUTE, &split).unwrap().chunk;
+    let undone = setup.next("one", 5_000).unwrap().chunk;
+    setup.app.undo("one").unwrap();
+    assert_eq!((first.files.len(), second.files.len()), (2, 2));
+    // Not recorded, so it is never touched, whatever it is called.
+    let stranger = "One - 009 - 00h00m00s-00h00m05s.mp3";
+    std::fs::write(setup.dir.path().join("out").join(stranger), "mine").unwrap();
+
+    let wanted = file_names(&[first.files.clone(), undone.files.clone()].concat());
+    let before = setup.outputs();
+    let dry_run = CleanOptions {
+        dry_run: true,
+        ..CleanOptions::default()
+    };
+    let size: u64 = [&first.files[..], &undone.files[..]]
+        .concat()
+        .iter()
+        .map(|file| file.metadata().unwrap().len())
+        .sum();
+    let would = setup.app.clean(None, dry_run).unwrap();
+    assert_eq!(cleaned_names(&would), wanted);
+    assert_eq!(would.total_bytes(), size);
+    assert_eq!(setup.outputs(), before);
+
+    let cleaned = setup.clean(None);
+    assert_eq!(cleaned.files, would.files);
+    let mut left = file_names(&second.files);
+    left.push(stranger.into());
+    left.sort();
+    assert_eq!(setup.outputs(), left);
+    assert!(setup.clean(None).files.is_empty());
+
+    // Places and corrections work as before, for the kept chunk and for cleaned ones.
+    assert_eq!(setup.position("One"), 4 * MINUTE);
+    let heard = Length::from_ms(5_000);
+    assert_eq!(
+        setup.app.listened("one", heard).unwrap().1.as_ms(),
+        2 * MINUTE + 5_000
+    );
+    let cleaned = setup.app.clean(None, ALL).unwrap();
+    assert_eq!(cleaned_names(&cleaned), file_names(&second.files));
+    assert_eq!(setup.outputs(), [stranger]);
+    assert_eq!(setup.position("One"), 2 * MINUTE + 5_000);
+    assert_eq!(setup.app.undo("one").unwrap().1, second);
+    assert_eq!(setup.position("One"), 2 * MINUTE);
+    assert_eq!(setup.app.listened("one", heard).unwrap().1.as_ms(), 5_000);
+    assert_eq!(setup.app.undo("one").unwrap().1, first);
+    assert_eq!(setup.position("One"), 0);
+}
+
+#[test]
+fn clean_keeps_a_file_that_was_exported_again_after_undo() {
+    let (_library, mut setup) = two_books();
+    // The second time, the undone file was cleaned before it was made again.
+    for clean_between in [false, true] {
+        let undone = setup.next("one", 5_000).unwrap().chunk;
+        setup.app.undo("one").unwrap();
+        if clean_between {
+            assert_eq!(cleaned_names(&setup.clean(None)), file_names(&undone.files));
+        }
+        let current = setup.next("one", 5_000).unwrap().chunk;
+        assert_eq!(current.files, undone.files);
+        assert!(setup.clean(None).files.is_empty());
+        assert!(setup.clean(Some("one")).files.is_empty());
+        assert!(current.files[0].is_file());
+
+        // Once it is not the last chunk, the file goes, and is counted once.
+        setup.next("one", 5_000).unwrap();
+        assert_eq!(
+            cleaned_names(&setup.clean(None)),
+            file_names(&current.files)
+        );
+        let last = setup.app.undo("one").unwrap().1;
+        setup.app.undo("one").unwrap();
+        assert_eq!(cleaned_names(&setup.clean(None)), file_names(&last.files));
+        assert_eq!(setup.position("One"), 0);
+    }
+}
+
+#[test]
+fn clean_can_be_limited_to_one_book() {
+    let (library, mut setup) = two_books();
+    let mut files = Vec::new();
+    for book in ["one", "two"] {
+        for _ in 0..2 {
+            files.extend(setup.next(book, 5_000).unwrap().chunk.files);
+        }
+    }
+    let names = file_names(&files);
+    let cleaned = setup.clean(Some("one"));
+    assert_eq!(cleaned.title.as_deref(), Some("One"));
+    assert_eq!(cleaned_names(&cleaned), names[..1]);
+    assert_eq!(setup.outputs(), names[1..]);
+    assert!(matches!(
+        setup.app.clean(Some("three"), ALL),
+        Err(Error::NoSuchBook(_))
+    ));
+
+    // A book that is gone, even once it is back at the start and no longer listed.
+    std::fs::remove_file(library.path().join("Two.mp3")).unwrap();
+    assert_eq!(cleaned_names(&setup.clean(Some("two"))), names[2..3]);
+    setup.app.undo("two").unwrap();
+    setup.app.undo("two").unwrap();
+    assert_eq!(cleaned_names(&setup.clean(Some("two"))), names[3..]);
+    assert_eq!(setup.outputs(), names[1..2]);
+}
+
+#[test]
+fn clean_skips_files_that_are_gone_and_reports_folders_that_are() {
+    let (_library, mut setup) = two_books();
+    let gone = setup.next("one", 5_000).unwrap().chunk;
+    let old = setup.next("one", 5_000).unwrap().chunk;
+    setup.next("one", 5_000).unwrap();
+    std::fs::remove_file(&gone.files[0]).unwrap();
+    assert_eq!(cleaned_names(&setup.clean(None)), file_names(&old.files));
+
+    // Like a drive that is unplugged, while another output folder is there.
+    let out = setup.dir.path().join("out");
+    let away = setup.dir.path().join("away");
+    let mut settings = setup.app.settings().unwrap();
+    settings.output_dir = Some(setup.dir.path().join("out 2"));
+    setup.app.save_settings(settings).unwrap();
+    let here = setup.next("one", 5_000).unwrap().chunk;
+    std::fs::rename(&out, &away).unwrap();
+    let cleaned = setup.app.clean(None, ALL).unwrap();
+    // Reported once for the folder, not for each file.
+    assert!(matches!(&cleaned.failed[..], [Error::MissingFolder(dir)] if *dir == out));
+    assert_eq!(cleaned.files.len(), 1);
+    assert!(!here.files[0].exists());
+
+    // Once it is back, its files are cleaned after all.
+    std::fs::rename(&away, &out).unwrap();
+    assert_eq!(cleaned_names(&setup.clean(None)).len(), 1);
+    assert!(setup.outputs().is_empty());
+    assert_eq!(setup.position("One"), 20_000);
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_reports_a_file_that_it_may_not_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_library, mut setup) = two_books();
+    let locked = setup.next("one", 5_000).unwrap().chunk;
+    let mut settings = setup.app.settings().unwrap();
+    settings.output_dir = Some(setup.dir.path().join("out 2"));
+    setup.app.save_settings(settings).unwrap();
+    let other = setup.next("one", 5_000).unwrap().chunk;
+    let out = setup.dir.path().join("out");
+    let allow = |mode| std::fs::set_permissions(&out, PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o555);
+    let cleaned = setup.app.clean(None, ALL).unwrap();
+    allow(0o755);
+    assert!(matches!(&cleaned.failed[..], [Error::Io { path, .. }] if *path == locked.files[0]));
+    assert_eq!(cleaned.files.len(), 1);
+    assert!(locked.files[0].is_file() && !other.files[0].exists());
+    assert_eq!(cleaned_names(&setup.clean(None)), file_names(&locked.files));
 }

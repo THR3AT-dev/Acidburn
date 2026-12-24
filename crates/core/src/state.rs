@@ -12,7 +12,7 @@ use crate::time::{Length, Position};
 use crate::{Error, Result, exporter};
 
 /// Each entry upgrades the database by one version. Never edit one that was released.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     // 1: first version
     "
 CREATE TABLE settings (
@@ -81,6 +81,10 @@ CREATE TABLE output_names (
 ALTER TABLE books ADD COLUMN files_changed INTEGER NOT NULL DEFAULT 0
   CHECK (files_changed IN (0, 1));
 ",
+    // 6: remembers which exported files were deleted
+    "
+ALTER TABLE chunk_files ADD COLUMN deleted_at TEXT;
+",
 ];
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
@@ -140,6 +144,14 @@ impl Chunk {
     pub fn listening_time(&self) -> Length {
         self.speed.listening_time(self.end.since(self.start))
     }
+}
+
+/// An exported file that has not been deleted by [`Store::clean`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedFile {
+    pub path: PathBuf,
+    /// Its chunk is one of those being cleaned. Another chunk may still need the same path.
+    pub unneeded: bool,
 }
 
 pub struct Store {
@@ -483,6 +495,49 @@ impl Store {
         tx.commit()?;
         Ok(Some(chunk))
     }
+
+    /// Passes every recorded file, of all books, to `delete`, and marks those it returns as
+    /// deleted. Unneeded are the files of `book_id`, or of every book, except those of each
+    /// book's last chunk, unless `include_last`.
+    ///
+    /// Nothing else can be saved meanwhile, so no chunk can start to need a file halfway.
+    pub fn clean(
+        &mut self,
+        book_id: Option<i64>,
+        include_last: bool,
+        delete: impl FnOnce(&[RecordedFile]) -> Vec<PathBuf>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The last chunks are the ones that `last_chunk` finds.
+        let files = tx
+            .prepare(
+                "SELECT path, (?1 IS NULL OR book_id = ?1) AND (?2 OR chunk_id NOT IN (
+                     SELECT max(id) FROM chunks WHERE undone_at IS NULL GROUP BY book_id))
+                 FROM chunk_files JOIN chunks ON chunks.id = chunk_id
+                 WHERE deleted_at IS NULL ORDER BY chunk_id, part",
+            )?
+            .query_map(params![book_id, include_last], |row| {
+                Ok(RecordedFile {
+                    path: row.get::<_, String>(0)?.into(),
+                    unneeded: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for path in delete(&files) {
+            // Every chunk with this path has lost its file.
+            tx.execute(
+                &format!(
+                    "UPDATE chunk_files SET deleted_at = {NOW}
+                     WHERE path = ?1 AND deleted_at IS NULL"
+                ),
+                [path.to_string_lossy()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn version(db: &Connection) -> Result<usize> {
@@ -754,7 +809,7 @@ mod tests {
         drop(old);
 
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(version(&store.db).unwrap(), 5);
+        assert_eq!(version(&store.db).unwrap(), MIGRATIONS.len());
         let one = store.book("one", "One").unwrap();
         assert_eq!((one.id, one.position, one.has_chunk), (7, ms(1_000), true));
         let two = store.book("two", "Two").unwrap();
@@ -764,6 +819,79 @@ mod tests {
         assert_eq!(store.last_chunk(7).unwrap().unwrap().number, 1);
         let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
         assert_eq!(version(&backup).unwrap(), 4);
+    }
+
+    #[test]
+    fn upgrades_a_version_5_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acidburn.db");
+        let old = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..5] {
+            old.execute_batch(migration).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO books VALUES (7, 'One', 'one', 2000, 'then', 1);
+             INSERT INTO chunks VALUES (3, 7, 1, 0, 1000, 0, 'then', NULL, 100);
+             INSERT INTO chunks VALUES (4, 7, 2, 1000, 2000, 1000, 'then', NULL, 100);
+             INSERT INTO chunk_files VALUES (3, 1, 'old.mp3');
+             INSERT INTO chunk_files VALUES (4, 1, 'new.mp3');
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+        drop(old);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(version(&store.db).unwrap(), MIGRATIONS.len());
+        let book = store.book("one", "One").unwrap();
+        assert_eq!((book.id, book.position), (7, ms(2_000)));
+        assert!(book.files_changed);
+        // Files exported before the upgrade can be cleaned too.
+        assert_eq!(recorded(&mut store, None, false), ["-old.mp3", "new.mp3"]);
+        let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
+        assert_eq!(version(&backup).unwrap(), 5);
+    }
+
+    /// The files that `clean` passes on, with a `-` before the unneeded ones.
+    fn recorded(store: &mut Store, book_id: Option<i64>, include_last: bool) -> Vec<String> {
+        let mut found = Vec::new();
+        let list = |files: &[RecordedFile]| {
+            for file in files {
+                let mark = if file.unneeded { "-" } else { "" };
+                found.push(format!("{mark}{}", file.path.display()));
+            }
+            Vec::new()
+        };
+        store.clean(book_id, include_last, list).unwrap();
+        found
+    }
+
+    #[test]
+    fn deleted_files_stay_in_the_history_but_are_not_cleaned_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let one = store.book("one", "One").unwrap().id;
+        let two = store.book("two", "Two").unwrap().id;
+        let with_file = |mut chunk: Chunk, file: &str| {
+            chunk.files = vec![file.into()];
+            chunk
+        };
+        let first = with_file(chunk(1, 0, 1_000), "a");
+        store.record_chunk(one, &first).unwrap();
+        store.undo(one).unwrap();
+        store.record_chunk(one, &first).unwrap();
+        store
+            .record_chunk(two, &with_file(chunk(1, 0, 1_000), "b"))
+            .unwrap();
+        assert_eq!(recorded(&mut store, None, false), ["-a", "a", "b"]);
+        assert_eq!(recorded(&mut store, Some(two), true), ["a", "a", "-b"]);
+        assert_eq!(recorded(&mut store, Some(one), true), ["-a", "-a", "b"]);
+
+        store.clean(None, true, |_| vec!["a".into()]).unwrap();
+        assert_eq!(recorded(&mut store, None, true), ["-b"]);
+        // A new file with the same name is recorded again.
+        assert_eq!(store.undo(one).unwrap().unwrap(), first);
+        store.record_chunk(one, &first).unwrap();
+        assert_eq!(recorded(&mut store, None, false), ["b", "a"]);
     }
 
     #[test]

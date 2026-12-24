@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::cleaner::{self, CleanOptions, Cleaned};
 use crate::exporter::{self, Export};
 use crate::ffmpeg::Tools;
 use crate::library::{self, FoundBook, FoundFile};
@@ -304,14 +305,38 @@ impl App {
         Ok((title, position))
     }
 
-    /// Goes back to before the last chunk. Its MP3 is left alone. If the book needed
-    /// checking, it still does, unless this is the start.
+    /// Goes back to before the last chunk. Its files are left for [`App::clean`]. If the
+    /// book needed checking, it still does, unless this is the start.
     pub fn undo(&mut self, query: &str) -> Result<(String, Chunk)> {
         let (title, book) = self.find_saved(query)?;
         match self.store.undo(book.id)? {
             Some(chunk) => Ok((title, chunk)),
             None => Err(Error::NoChunks(title)),
         }
+    }
+
+    /// Deletes exported files that are no longer needed, of one book or of all of them: those
+    /// of every chunk except each book's last one, which may still be in use. The history and
+    /// the places in the books stay as they are.
+    ///
+    /// Files that cannot be deleted do not stop the others. See [`Cleaned::failed`].
+    pub fn clean(&mut self, query: Option<&str>, options: CleanOptions) -> Result<Cleaned> {
+        let (title, book_id) = match query {
+            Some(query) => {
+                let (title, book) = self.find_with_history(query)?;
+                (Some(title), Some(book.id))
+            }
+            None => (None, None),
+        };
+        let mut cleaned = Cleaned::default();
+        self.store.clean(book_id, options.include_last, |files| {
+            cleaned = cleaner::clean(files, options.dry_run);
+            if options.dry_run {
+                return Vec::new();
+            }
+            cleaned.files.iter().map(|file| file.path.clone()).collect()
+        })?;
+        Ok(Cleaned { title, ..cleaned })
     }
 
     fn scan(&self) -> Result<(PathBuf, library::Scan)> {
@@ -454,6 +479,27 @@ impl App {
             }
         };
         saved.retain(|book| titles.contains_key(&book.path));
+        let book = pick(query, saved.iter().collect(), |book| Names {
+            unique: &titles[&book.path],
+            title: &book.title,
+            path: &book.path,
+        })?;
+        Ok((titles[&book.path].clone(), book.clone()))
+    }
+
+    /// Like [`Self::find_saved`], but if nothing matches, also looks at books that are gone
+    /// and back at the start. They are not shown anywhere, but may have undone chunks.
+    fn find_with_history(&self, query: &str) -> Result<(String, Book)> {
+        match self.find_saved(query) {
+            Err(Error::NoSuchBook(_)) => {}
+            result => return result,
+        }
+        let saved = self.store.books()?;
+        let books: Vec<_> = saved
+            .iter()
+            .map(|book| (book.title.as_str(), book.path.as_str()))
+            .collect();
+        let titles = titles_by_path(&books);
         let book = pick(query, saved.iter().collect(), |book| Names {
             unique: &titles[&book.path],
             title: &book.title,
