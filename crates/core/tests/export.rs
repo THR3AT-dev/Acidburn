@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use acidburn_core::{App, Error, Exported, Length, Position};
+use acidburn_core::{App, Error, Exported, Length, Position, Settings};
 use tempfile::TempDir;
 
 const MINUTE: u64 = 60_000;
@@ -19,14 +19,18 @@ impl Setup {
     fn new(library: &Path) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::open(Some(dir.path().join("data"))).unwrap();
-        app.configure(Some(library), Some(&dir.path().join("out")))
-            .unwrap();
+        app.save_settings(Settings {
+            library_dir: Some(library.into()),
+            output_dir: Some(dir.path().join("out")),
+            part_length: None,
+        })
+        .unwrap();
         Self { dir, app }
     }
 
     fn next(&mut self, book: &str, ms: u64) -> Result<Exported, Error> {
         self.app
-            .export_next(book, Length::from_ms(ms), |_| (), |_| ())
+            .export_next(book, Length::from_ms(ms), None, |_| (), |_| ())
     }
 
     fn position(&mut self, title: &str) -> u64 {
@@ -102,7 +106,7 @@ fn chunk_across_three_files_has_the_right_audio_in_order() {
     assert_eq!(exported.chunk.end.as_ms(), 18 * MINUTE);
     assert_eq!(setup.position("The Art of War"), 18 * MINUTE);
 
-    let chunk = decode(&exported.chunk.output_path);
+    let chunk = decode(&exported.chunk.files[0]);
     let length_ms = (chunk.len() * 1000 / RATE) as u64;
     assert!(length_ms.abs_diff(10 * MINUTE) < 300, "{length_ms}");
 
@@ -138,9 +142,9 @@ fn consecutive_chunks_join_without_losing_or_repeating_audio() {
         assert_eq!((one.chunk.number, two.chunk.number), (1, 2));
         assert_eq!(one.chunk.end.as_ms(), two.chunk.start.as_ms());
 
-        let mut joined = decode(&one.chunk.output_path);
+        let mut joined = decode(&one.chunk.files[0]);
         joined.truncate(60 * RATE);
-        joined.extend(decode(&two.chunk.output_path));
+        joined.extend(decode(&two.chunk.files[0]));
         let extension = if title.starts_with("the") {
             "mp3"
         } else {
@@ -317,8 +321,48 @@ fn small_gaps_in_a_file_do_not_shorten_the_chunk() {
 
     let mut setup = Setup::new(library.path());
     let exported = setup.next("book", 55_000).unwrap();
-    let chunk = decode(&exported.chunk.output_path);
+    let chunk = decode(&exported.chunk.files[0]);
     let length_ms = (chunk.len() * 1000 / RATE) as u64;
     assert!(length_ms.abs_diff(55_000) < 100, "{length_ms}");
     assert_same_audio(&chunk, 50_000, &decode(&whole), 50_000);
+}
+
+#[test]
+fn a_split_workout_plays_like_one_file() {
+    let mut setup = Setup::new(&fixtures());
+    let start = Position::from_ms(7 * MINUTE);
+    setup.app.set_position("art of war", start, |_| ()).unwrap();
+    let mut progress = Vec::new();
+    // The second part crosses from the first source file into the second.
+    let exported = setup
+        .app
+        .export_next(
+            "art of war",
+            Length::from_ms(3 * MINUTE + 40_000),
+            Some(Length::from_ms(MINUTE)),
+            |_| (),
+            |done| progress.push(done),
+        )
+        .unwrap();
+    assert!(progress.is_sorted(), "{progress:?}");
+    assert_eq!(setup.position("The Art of War"), 10 * MINUTE + 40_000);
+
+    let files = &exported.chunk.files;
+    assert_eq!(files.len(), 4);
+    let name = "The Art of War - 001 - 00h07m00s-00h10m40s - part 02 of 04.mp3";
+    assert_eq!(files[1].file_name().unwrap(), name);
+    let outputs = std::fs::read_dir(setup.dir.path().join("out")).unwrap();
+    assert_eq!(outputs.count(), 4);
+
+    let folder = fixtures().join("The Art of War");
+    let mut source = decode(&folder.join("art_of_war_01-02_sun_tzu_64kb.mp3"));
+    source.extend(decode(&folder.join("art_of_war_03-04_sun_tzu_64kb.mp3")));
+    for (index, file) in files.iter().enumerate() {
+        let part = decode(file);
+        let from = (7 + index as u64) * MINUTE;
+        let length = if index == 3 { 40_000 } else { MINUTE };
+        assert!(((part.len() * 1000 / RATE) as u64).abs_diff(length) < 100);
+        assert_same_audio(&part, 500, &source, from + 500);
+        assert_same_audio(&part, length - 3_500, &source, from + length - 3_500);
+    }
 }

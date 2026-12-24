@@ -52,7 +52,7 @@ pub enum Error {
     #[error("the exported file is {actual} long instead of {expected}, so it was discarded")]
     WrongLength { expected: Length, actual: Length },
     #[error("the saved data was written by a newer version of Acidburn (format {0})")]
-    NewerDatabase(i64),
+    NewerDatabase(usize),
     #[error("problem with the saved data: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("{}: {source}", path.display())]

@@ -60,4 +60,19 @@ fn remembers_the_place_between_runs() {
             .is_file()
     );
     assert!(run(&["list"]).contains("at 1:07:00 of 1:12:17"));
+
+    // Splitting is a setting that one workout can override.
+    let created = |text: String| text.matches("Created").count();
+    assert!(run(&["config", "--split", "1m"]).contains("files of 0:01:00"));
+    assert_eq!(created(run(&["next", "art of war", "2m"])), 2);
+    assert_eq!(
+        created(run(&["next", "art of war", "2m", "--split", "off"])),
+        1
+    );
+    assert!(run(&["config", "--split", "off"]).contains("Split:   off"));
+    assert!(
+        !acidburn(&data, &["config", "--split", "5s"])
+            .status
+            .success()
+    );
 }

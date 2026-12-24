@@ -38,6 +38,14 @@ acidburn listened dune 40m     # only heard 40 minutes of the last chunk
 acidburn undo dune             # go back to before the last chunk
 ```
 
+If your player forgets its place when switched off, split workouts into shorter files:
+
+```sh
+acidburn next dune 1h --split 10m   # this workout: six 10-minute files
+acidburn config --split 10m         # every workout from now on
+acidburn config --split off         # back to one file
+```
+
 Any part of a title works, as long as it matches one book. `acidburn list --files` shows the order of a book's files.
 
 Your audiobooks are never changed. Copy-protected Audible files are not supported.

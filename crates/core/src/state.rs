@@ -9,9 +9,10 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::time::{Length, Position};
 use crate::{Error, Result};
 
-const SCHEMA_VERSION: i64 = 1;
-
-const SCHEMA: &str = "
+/// Each entry upgrades the database by one version. Never edit one that was released.
+const MIGRATIONS: [&str; 2] = [
+    // 1: first version
+    "
 CREATE TABLE settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -43,7 +44,19 @@ CREATE TABLE chunks (
   created_at           TEXT NOT NULL,
   undone_at            TEXT
 );
-";
+",
+    // 2: a chunk can be split into several files
+    "
+CREATE TABLE chunk_files (
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  part     INTEGER NOT NULL,
+  path     TEXT NOT NULL,
+  PRIMARY KEY (chunk_id, part)
+);
+INSERT INTO chunk_files (chunk_id, part, path) SELECT id, 1, output_path FROM chunks;
+ALTER TABLE chunks DROP COLUMN output_path;
+",
+];
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 
@@ -51,6 +64,8 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 pub struct Settings {
     pub library_dir: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
+    /// Split each workout into files of this length.
+    pub part_length: Option<Length>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +92,8 @@ pub struct Chunk {
     pub end: Position,
     /// Where the book was before this chunk, restored by undo.
     pub previous_position: Position,
-    pub output_path: PathBuf,
+    /// The exported files, in order.
+    pub files: Vec<PathBuf>,
 }
 
 impl Chunk {
@@ -98,52 +114,50 @@ impl Store {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
-        // Taking the write lock first means two new processes cannot both create the tables.
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.pragma_query_value(None, "user_version", |row| row.get(0))? {
-            0 => {
-                tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            SCHEMA_VERSION => {}
-            newer => return Err(Error::NewerDatabase(newer)),
-        }
-        tx.commit()?;
+        upgrade(&mut db, path)?;
         Ok(Self { db })
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let get = |key: &str| -> Result<Option<PathBuf>> {
-            let value: Option<String> = self
+        let get = |key: &str| -> Result<Option<String>> {
+            Ok(self
                 .db
                 .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
                     row.get(0)
                 })
-                .optional()?;
-            Ok(value.map(PathBuf::from))
+                .optional()?)
         };
         Ok(Settings {
-            library_dir: get("library_dir")?,
-            output_dir: get("output_dir")?,
+            library_dir: get("library_dir")?.map(PathBuf::from),
+            output_dir: get("output_dir")?.map(PathBuf::from),
+            part_length: get("part_length_ms")?
+                .and_then(|ms| ms.parse().ok())
+                .map(Length::from_ms),
         })
     }
 
     pub fn save_settings(&mut self, settings: &Settings) -> Result<()> {
+        let text = |path: &Option<PathBuf>| match path {
+            None => Ok(None),
+            Some(path) => path.to_str().map(|s| Some(s.to_owned())).ok_or_else(|| {
+                Error::InvalidSetting(format!("{} is not valid Unicode", path.display()))
+            }),
+        };
+        let part_length = settings.part_length.map(|part| part.as_ms().to_string());
         let tx = self.db.transaction()?;
         for (key, value) in [
-            ("library_dir", &settings.library_dir),
-            ("output_dir", &settings.output_dir),
+            ("library_dir", text(&settings.library_dir)?),
+            ("output_dir", text(&settings.output_dir)?),
+            ("part_length_ms", part_length),
         ] {
-            if let Some(path) = value {
-                let text = path.to_str().ok_or_else(|| {
-                    Error::InvalidSetting(format!("{} is not valid Unicode", path.display()))
-                })?;
-                tx.execute(
+            match value {
+                Some(value) => tx.execute(
                     "INSERT INTO settings (key, value) VALUES (?1, ?2)
                      ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    [key, text],
-                )?;
-            }
+                    [key, &value],
+                )?,
+                None => tx.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+            };
         }
         tx.commit()?;
         Ok(())
@@ -246,18 +260,24 @@ impl Store {
         tx.execute(
             &format!(
                 "INSERT INTO chunks (book_id, number, start_ms, end_ms, previous_position_ms,
-                                     output_path, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, {NOW})"
+                                     created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, {NOW})"
             ),
             params![
                 book_id,
                 chunk.number,
                 chunk.start,
                 chunk.end,
-                chunk.previous_position,
-                chunk.output_path.to_string_lossy()
+                chunk.previous_position
             ],
         )?;
+        let chunk_id = tx.last_insert_rowid();
+        for (index, file) in chunk.files.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO chunk_files (chunk_id, part, path) VALUES (?1, ?2, ?3)",
+                params![chunk_id, index + 1, file.to_string_lossy()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -281,6 +301,40 @@ impl Store {
         tx.commit()?;
         Ok(Some(chunk))
     }
+}
+
+fn version(db: &Connection) -> Result<usize> {
+    let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > MIGRATIONS.len() {
+        return Err(Error::NewerDatabase(version));
+    }
+    Ok(version)
+}
+
+/// Creates the tables in a new database, or brings an older one up to date.
+fn upgrade(db: &mut Connection, path: &Path) -> Result<()> {
+    let current = version(db)?;
+    if current == MIGRATIONS.len() {
+        return Ok(());
+    }
+    if current > 0 {
+        let backup = path.with_extension("db.bak");
+        match std::fs::remove_file(&backup) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::io(&backup)(e));
+            }
+            _ => {}
+        }
+        db.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
+    }
+    // Look again once we hold the write lock: another process may have just done this.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for migration in &MIGRATIONS[version(&tx)?..] {
+        tx.execute_batch(migration)?;
+    }
+    tx.pragma_update(None, "user_version", MIGRATIONS.len())?;
+    tx.commit()?;
+    Ok(())
 }
 
 // Times are stored as whole milliseconds.
@@ -320,7 +374,7 @@ fn read_book(row: &Row) -> rusqlite::Result<Book> {
 fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
     let found = db
         .query_row(
-            "SELECT id, number, start_ms, end_ms, previous_position_ms, output_path FROM chunks
+            "SELECT id, number, start_ms, end_ms, previous_position_ms FROM chunks
              WHERE book_id = ?1 AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
             [book_id],
             |row| {
@@ -329,13 +383,20 @@ fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
                     start: row.get(2)?,
                     end: row.get(3)?,
                     previous_position: row.get(4)?,
-                    output_path: PathBuf::from(row.get::<_, String>(5)?),
+                    files: Vec::new(),
                 };
-                Ok((row.get(0)?, chunk))
+                Ok((row.get::<_, i64>(0)?, chunk))
             },
         )
         .optional()?;
-    Ok(found)
+    let Some((id, mut chunk)) = found else {
+        return Ok(None);
+    };
+    let mut query = db.prepare("SELECT path FROM chunk_files WHERE chunk_id = ?1 ORDER BY part")?;
+    for file in query.query_map([id], |row| row.get::<_, String>(0))? {
+        chunk.files.push(file?.into());
+    }
+    Ok(Some((id, chunk)))
 }
 
 #[cfg(test)]
@@ -352,7 +413,7 @@ mod tests {
             start: ms(start_ms),
             end: ms(end_ms),
             previous_position: ms(start_ms),
-            output_path: "out.mp3".into(),
+            files: vec!["part 1.mp3".into(), "part 2.mp3".into()],
         }
     }
 
@@ -379,7 +440,7 @@ mod tests {
         let id = store.book("one", "One").unwrap().id;
         store.record_chunk(id, &chunk(1, 0, 1_000)).unwrap();
         store.record_chunk(id, &chunk(2, 1_000, 2_000)).unwrap();
-        assert_eq!(store.undo(id).unwrap().unwrap().number, 2);
+        assert_eq!(store.undo(id).unwrap().unwrap(), chunk(2, 1_000, 2_000));
         assert_eq!(store.book("one", "One").unwrap().position, ms(1_000));
         assert_eq!(store.undo(id).unwrap().unwrap().number, 1);
         assert_eq!(store.book("one", "One").unwrap().position, ms(0));
@@ -410,6 +471,45 @@ mod tests {
         backwards.previous_position = ms(0);
         assert!(store.record_chunk(id, &backwards).is_err());
         assert_eq!(store.book("one", "One").unwrap().position, ms(0));
+    }
+
+    #[test]
+    fn upgrades_a_version_1_database_and_keeps_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acidburn.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(MIGRATIONS[0]).unwrap();
+        old.execute_batch(
+            "INSERT INTO books VALUES (7, 'One', 'one', 1000, 'then');
+             INSERT INTO chunks VALUES (3, 7, 1, 0, 1000, 0, 'old.mp3', 'then', NULL);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(old);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.book("one", "One").unwrap().position, ms(1_000));
+        let last = store.last_chunk(7).unwrap().unwrap();
+        assert_eq!(last.files, [PathBuf::from("old.mp3")]);
+        let backup = Connection::open(dir.path().join("acidburn.db.bak")).unwrap();
+        assert_eq!(version(&backup).unwrap(), 1);
+    }
+
+    #[test]
+    fn settings_can_be_changed_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        assert_eq!(store.settings().unwrap(), Settings::default());
+        let mut settings = Settings {
+            library_dir: Some("books".into()),
+            output_dir: Some("out".into()),
+            part_length: Some(Length::from_secs(600)),
+        };
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.settings().unwrap(), settings);
+        settings.part_length = None;
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.settings().unwrap(), settings);
     }
 
     #[test]

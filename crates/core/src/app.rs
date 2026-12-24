@@ -97,13 +97,18 @@ impl App {
         self.store.settings()
     }
 
-    /// Changes the given folders and leaves the others as they were.
-    pub fn configure(&mut self, library: Option<&Path>, output: Option<&Path>) -> Result<Settings> {
-        let mut settings = self.store.settings()?;
-        if let Some(dir) = library {
+    /// Checks and saves the settings, returning them with full paths.
+    pub fn save_settings(&mut self, mut settings: Settings) -> Result<Settings> {
+        // Folders that stay the same are not checked: their drive may be unplugged.
+        let current = self.store.settings()?;
+        if settings.library_dir != current.library_dir
+            && let Some(dir) = &settings.library_dir
+        {
             settings.library_dir = Some(existing_dir(dir)?);
         }
-        if let Some(dir) = output {
+        if settings.output_dir != current.output_dir
+            && let Some(dir) = &settings.output_dir
+        {
             std::fs::create_dir_all(dir).map_err(Error::io(dir))?;
             settings.output_dir = Some(existing_dir(dir)?);
         }
@@ -114,6 +119,7 @@ impl App {
                     .into(),
             ));
         }
+        settings.part_length.map_or(Ok(()), check_part_length)?;
         self.store.save_settings(&settings)?;
         Ok(settings)
     }
@@ -178,14 +184,17 @@ impl App {
     }
 
     /// Exports the next `length` of a book and moves its position to the end of it.
+    /// With `part_length`, the chunk is split into several files of that length.
     /// `progress` receives the fraction done, from 0 to 1.
     pub fn export_next(
         &mut self,
         query: &str,
         length: Length,
+        part_length: Option<Length>,
         mut measuring: impl FnMut(&str),
         mut progress: impl FnMut(f64),
     ) -> Result<Exported> {
+        part_length.map_or(Ok(()), check_part_length)?;
         let output_dir = self
             .store
             .settings()?
@@ -202,17 +211,21 @@ impl App {
         let durations: Vec<Length> = synced.files.iter().map(|file| file.duration).collect();
         let plan = planner::plan(&durations, position, length)
             .ok_or_else(|| Error::Finished(title.clone()))?;
+        let parts = match part_length {
+            Some(part) => planner::split(&durations, &plan, part),
+            None => vec![plan.clone()],
+        };
         let number = self
             .store
             .last_chunk(synced.book.id)?
             .map_or(1, |chunk| chunk.number + 1);
         let files: Vec<PathBuf> = synced.files.iter().map(|f| root.join(&f.path)).collect();
         let chunk_length = plan.end.since(plan.start);
-        let output_path = Export {
+        let exported_files = Export {
             tools: &self.tools,
             title: &title,
             number,
-            plan: &plan,
+            parts: &parts,
             files: &files,
             output_dir: &output_dir,
         }
@@ -223,7 +236,7 @@ impl App {
             start: plan.start,
             end: plan.end,
             previous_position: position,
-            output_path,
+            files: exported_files,
         };
         self.store.record_chunk(synced.book.id, &chunk)?;
         Ok(Exported {
@@ -356,6 +369,15 @@ fn existing_dir(dir: &Path) -> Result<PathBuf> {
     }
     // Rebuilding from components drops trailing slashes, so folders compare equal.
     Ok(absolute.components().collect())
+}
+
+fn check_part_length(part: Length) -> Result<()> {
+    if part < Length::from_secs(60) {
+        return Err(Error::InvalidSetting(
+            "parts must be at least 1 minute long".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Picks the item whose title equals the query, or else the only one containing it.
