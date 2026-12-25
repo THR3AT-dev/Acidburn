@@ -9,7 +9,7 @@ Made for headphones that play plain MP3 files and forget where you were.
 
 ## Download
 
-Get the newest version from [Releases](https://github.com/THR3AT-dev/acidburn/releases). Then see [how to use it](#the-window).
+Get the newest version from [Releases](https://github.com/THR3AT-dev/Acidburn/releases). Then see [how to use it](#the-window).
 
 ### Windows
 

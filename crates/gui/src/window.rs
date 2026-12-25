@@ -947,7 +947,7 @@ impl Window {
                     )));
                     ui.hyperlink_to(
                         small("Guide, source code and licences"),
-                        "https://github.com/THR3AT-dev/acidburn",
+                        "https://github.com/THR3AT-dev/Acidburn",
                     );
                 });
             });

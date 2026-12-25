@@ -5,4 +5,4 @@ LGPL version 2 or later. Neither was changed. They were built with only the part
 needs. You can replace them with other versions of FFmpeg.
 
 Their complete source code, and the script that built them, is in ffmpeg-source.tar.gz, next to
-this download at https://github.com/THR3AT-dev/acidburn/releases
+this download at https://github.com/THR3AT-dev/Acidburn/releases
