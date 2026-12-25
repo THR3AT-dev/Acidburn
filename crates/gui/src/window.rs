@@ -947,6 +947,16 @@ impl Window {
                             }
                         }
                     });
+                    ui.separator();
+                    ui.label(dim(format!(
+                        "Acidburn {}, free under the MIT licence. It uses FFmpeg and LAME, which \
+                         are under the LGPL.",
+                        acidburn_core::VERSION
+                    )));
+                    ui.hyperlink_to(
+                        small("Guide, source code and licences"),
+                        "https://github.com/THR3AT-dev/acidburn",
+                    );
                 });
             });
 

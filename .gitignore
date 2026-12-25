@@ -1,5 +1,9 @@
 /target/
 
+# Notes for working on it, which are not public.
+/handover.md
+/Plan.md
+
 # Private books for local testing. Never commit these.
 /test-books/
 
