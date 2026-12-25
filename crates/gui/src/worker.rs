@@ -292,11 +292,11 @@ fn make_next(
         Error::Cancelled => "Cancelled. Your place has not moved.".to_owned(),
         e => explain(&e),
     })?;
-    Ok(format!(
-        "Ready, in {}.{}",
-        folder.display(),
-        end_note(is_end)
-    ))
+    let ready = match folder {
+        Some(folder) => format!("Ready, in {}.", folder.display()),
+        None => "Ready.".into(),
+    };
+    Ok(ready + end_note(is_end))
 }
 
 /// Makes the next workout and puts it on the headphones. If it does not get there, the place
@@ -369,7 +369,7 @@ fn send_music(
     Ok(text)
 }
 
-/// Returns the folder it is in, and whether it is the end of the book.
+/// Returns the folder it is in, if known, and whether it is the end of the book.
 fn export(
     app: &mut App,
     book: i64,
@@ -377,7 +377,7 @@ fn export(
     share: f64,
     cancel: &CancelToken,
     send: &impl Fn(Event),
-) -> Result<(PathBuf, bool), Error> {
+) -> Result<(Option<PathBuf>, bool), Error> {
     let settings = app.settings()?;
     let exported = app.export_next(
         BookRef::Id(book),
@@ -392,10 +392,9 @@ fn export(
             });
         },
     )?;
-    Ok((
-        settings.output_dir.unwrap_or_default(),
-        exported.is_end_of_book(),
-    ))
+    let first = exported.chunk.files.first();
+    let folder = first.and_then(|file| file.parent()).map(PathBuf::from);
+    Ok((folder, exported.is_end_of_book()))
 }
 
 /// Returns what the user has to know about unplugging the headphones.

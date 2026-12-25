@@ -175,7 +175,7 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
     let mut app = App::open(std::env::var_os("ACIDBURN_DATA_DIR").map(PathBuf::from))?;
-    let measuring = |title: &str| eprintln!("Measuring \"{title}\"...");
+    let app = &mut app;
     match command {
         Command::Config {
             library,
@@ -183,246 +183,288 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn StdError>> {
             length,
             headphones,
             export,
-        } => {
-            let mut settings = app.settings()?;
-            if library.is_some() || output.is_some() || length.is_some() || !export.is_empty() {
-                settings.library_dir = library.or(settings.library_dir);
-                settings.output_dir = output.or(settings.output_dir);
-                if let Some(Toggle(length)) = length {
-                    settings.workout_length = length;
-                }
-                export.apply(&mut settings.export);
-                settings = app.save_settings(settings)?;
-            }
-            if let Some(folder) = headphones {
-                let is_off = folder.as_os_str().eq_ignore_ascii_case("off");
-                app.set_headphones((!is_off).then_some(folder.as_path()))?;
-            }
-            let show = |dir: Option<PathBuf>| {
-                dir.map_or("not set".into(), |dir| dir.display().to_string())
-            };
-            println!("Library: {}", show(settings.library_dir));
-            println!("Output:  {}", show(settings.output_dir));
-            let length = settings.workout_length;
-            println!(
-                "Length:  {}",
-                length.map_or("not set".into(), |l| l.to_string())
-            );
-            let toggle = |length: Option<Length>| length.map_or("off".into(), |l| l.to_string());
-            let ending = match settings.export.ending {
-                Ending::Pause => "at a pause within 30 seconds",
-                Ending::Exact => "exactly on time",
-            };
-            println!("End:     {ending}");
-            println!("Split:   {}", toggle(settings.export.part_length));
-            println!("Rewind:  {}", toggle(settings.export.rewind));
-            println!("Speed:   {}", settings.export.speed);
-            println!("Headphones: {}", show(app.headphones()?.map(|h| h.folder)));
-        }
-        Command::List { files } => {
-            let listing = app.list(measuring)?;
-            if listing.books.is_empty() {
-                println!("No books found.");
-            }
-            for book in &listing.books {
-                println!("{}{}", book.title, current_mark(book.is_current));
-                if book.is_finished() {
-                    println!("    finished ({})", book.total);
-                } else {
-                    println!(
-                        "    at {} of {}, {} left",
-                        book.position,
-                        book.total,
-                        book.remaining()
-                    );
-                }
-                if book.moved {
-                    println!("    found in a new place, so your position moved with it");
-                }
-                if book.files_changed {
-                    println!(
-                        "    WARNING: its files changed, so your place may be wrong. \
-                         Confirm or correct it with `acidburn set`"
-                    );
-                }
-                if files {
-                    for (number, file) in book.files.iter().enumerate() {
-                        println!("    {:>3}. {file}", number + 1);
-                    }
-                }
-            }
-            for book in &listing.missing {
-                println!("{}{}", book.title, current_mark(book.is_current));
-                println!("    not in the library; place kept at {}", book.position);
-            }
-            for problem in &listing.problems {
-                eprintln!("Skipped {problem}");
-            }
-        }
-        Command::Set { book, position } => {
-            let status = app.set_position(book.as_str(), position, measuring)?;
-            println!(
-                "{}: now at {} of {}",
-                status.title, status.position, status.total
-            );
-        }
+        } => config(app, library, output, length, headphones, &export)?,
+        Command::List { files } => list(app, files)?,
+        Command::Set { book, position } => set(app, &book, position)?,
         Command::Next {
             book,
             length,
             export,
-        } => {
-            let (book, length) = match (book, length) {
-                (Some(text), None) => book_or_length(&mut app, text)?,
-                both => both,
-            };
-            let mut options = app.settings()?.export;
-            export.apply(&mut options);
-            // Ctrl+C ends the whole program, so there is nothing to cancel.
-            let cancel = CancelToken::new();
-            let result = with_progress("Exporting", |progress| {
-                let book = book.as_deref();
-                app.export_next(book, length, &options, &cancel, measuring, progress)
-            });
-            let exported = result.map_err(|e| match e {
-                Error::NoDefaultLength => {
-                    let typed = if book.is_some() { "<book> " } else { "" };
-                    format!(
-                        "{e}. Type one, as in `acidburn next {typed}45m`, or save one with \
-                         `acidburn config --length 45m`"
-                    )
-                    .into()
-                }
-                e => name_a_book(e, "next <book> <length>"),
-            })?;
-            let chunk = &exported.chunk;
-            for file in &chunk.files {
-                println!("Created {}", file.display());
-            }
-            println!(
-                "{}: {} to {} ({})",
-                exported.title,
-                chunk.start,
-                chunk.end,
-                chunk.listening_time()
-            );
-            if exported.is_end_of_book() {
-                println!("That is the end of the book.");
-            }
-        }
-        Command::Listened { book, length } => {
-            let (title, position) = app
-                .listened(book.as_deref(), length)
-                .map_err(|e| name_a_book(e, "listened <book> <length>"))?;
-            println!("{title}: now at {position}");
-        }
-        Command::Undo { book } => {
-            let (title, chunk) = app
-                .undo(book.as_deref())
-                .map_err(|e| name_a_book(e, "undo <book>"))?;
-            println!("{title}: back at {}", chunk.previous_position);
-            println!("Run `acidburn clean` to delete files you no longer need.");
-        }
+        } => next(app, book, length, &export)?,
+        Command::Listened { book, length } => listened(app, book.as_deref(), length)?,
+        Command::Undo { book } => undo(app, book.as_deref())?,
         Command::Load {
             book,
             delete_others,
             no_eject,
-        } => {
-            let cancel = CancelToken::new();
-            let result = with_progress("Loading", |progress| {
-                let approved = match delete_others {
-                    true => app.other_files()?,
-                    false => Vec::new(),
-                };
-                app.load(book.as_deref(), &approved, &cancel, progress)
-            });
-            let loaded = result.map_err(|e| -> Box<dyn StdError> {
-                match e {
-                    Error::NoHeadphones => {
-                        format!("{e}. Plug them in and run `acidburn config --headphones <folder>`")
-                            .into()
-                    }
-                    Error::HeadphonesNotFound => format!(
-                        "{e}. If they were formatted, set them up again with `acidburn config \
-                         --headphones <folder>`"
-                    )
-                    .into(),
-                    Error::OtherFiles(_) => format!(
-                        "{e}. Move them somewhere else, or delete them with `acidburn load \
-                         --delete-others`"
-                    )
-                    .into(),
-                    Error::NoChunks(_) => {
-                        format!("{e}. Export a workout first with `acidburn next`").into()
-                    }
-                    Error::ExportGone(_) => format!(
-                        "{e}. To make the workout again, run `acidburn undo` and then \
-                         `acidburn next`"
-                    )
-                    .into(),
-                    e => name_a_book(e, "load <book>"),
-                }
-            })?;
-            if loaded.removed > 0 {
-                let files = if loaded.removed == 1 { "file" } else { "files" };
-                println!("Removed {} old {files}", loaded.removed);
-            }
-            for file in &loaded.files {
-                println!("Loaded {}", file.display());
-            }
-            let ejected = match no_eject {
-                true => Ejected::Unsupported,
-                false => app.eject(&loaded),
-            };
-            match ejected {
-                Ejected::Yes => println!("{}: ready. You can unplug them now.", loaded.title),
-                Ejected::Unsupported => {
-                    println!(
-                        "{}: ready. Eject them before you unplug them.",
-                        loaded.title
-                    );
-                }
-                Ejected::Failed(reason) => {
-                    println!(
-                        "{}: ready. Eject them before you unplug them.",
-                        loaded.title
-                    );
-                    eprintln!("Could not eject them: {reason}");
-                }
-            }
-        }
+        } => load(app, book.as_deref(), delete_others, no_eject)?,
         Command::Clean { book, all, dry_run } => {
-            let options = CleanOptions {
-                include_last: all,
-                dry_run,
-            };
-            let cleaned = app.clean(book.as_deref().map(BookRef::Named), options)?;
-            let (deleted, freed) = if dry_run {
-                ("Would delete", "would free")
-            } else {
-                ("Deleted", "freed")
-            };
-            for file in &cleaned.files {
-                println!("{deleted} {}", file.path.display());
-            }
-            let prefix = cleaned.title.as_ref().map(|title| format!("{title}: "));
-            let prefix = prefix.unwrap_or_default();
-            let count = cleaned.files.len();
-            if count > 0 {
-                let files = if count == 1 { "file" } else { "files" };
-                let space = size(cleaned.total_bytes());
-                println!("{prefix}{count} {files}, {freed} {space}");
-            } else if cleaned.failed.is_empty() {
-                println!("{prefix}nothing to delete");
-            }
-            for problem in &cleaned.failed {
-                eprintln!("Could not clean {problem}");
-            }
-            if !cleaned.failed.is_empty() {
-                return Ok(ExitCode::FAILURE);
-            }
+            return clean(app, book.as_deref(), all, dry_run);
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn config(
+    app: &mut App,
+    library: Option<PathBuf>,
+    output: Option<PathBuf>,
+    length: Option<Toggle>,
+    headphones: Option<PathBuf>,
+    export: &ExportArgs,
+) -> Result<(), Box<dyn StdError>> {
+    let mut settings = app.settings()?;
+    if library.is_some() || output.is_some() || length.is_some() || !export.is_empty() {
+        settings.library_dir = library.or(settings.library_dir);
+        settings.output_dir = output.or(settings.output_dir);
+        if let Some(Toggle(length)) = length {
+            settings.workout_length = length;
+        }
+        export.apply(&mut settings.export);
+        settings = app.save_settings(settings)?;
+    }
+    if let Some(folder) = headphones {
+        let is_off = folder.as_os_str().eq_ignore_ascii_case("off");
+        app.set_headphones((!is_off).then_some(folder.as_path()))?;
+    }
+    let show = |dir: Option<PathBuf>| dir.map_or("not set".into(), |dir| dir.display().to_string());
+    println!("Library: {}", show(settings.library_dir));
+    println!("Output:  {}", show(settings.output_dir));
+    let length = settings.workout_length;
+    println!(
+        "Length:  {}",
+        length.map_or("not set".into(), |l| l.to_string())
+    );
+    let toggle = |length: Option<Length>| length.map_or("off".into(), |l| l.to_string());
+    let ending = match settings.export.ending {
+        Ending::Pause => "at a pause within 30 seconds",
+        Ending::Exact => "exactly on time",
+    };
+    println!("End:     {ending}");
+    println!("Split:   {}", toggle(settings.export.part_length));
+    println!("Rewind:  {}", toggle(settings.export.rewind));
+    println!("Speed:   {}", settings.export.speed);
+    println!("Headphones: {}", show(app.headphones()?.map(|h| h.folder)));
+    Ok(())
+}
+
+fn list(app: &mut App, files: bool) -> Result<(), Box<dyn StdError>> {
+    let listing = app.list(measuring)?;
+    if listing.books.is_empty() {
+        println!("No books found.");
+    }
+    for book in &listing.books {
+        println!("{}{}", book.title, current_mark(book.is_current));
+        if book.is_finished() {
+            println!("    finished ({})", book.total);
+        } else {
+            println!(
+                "    at {} of {}, {} left",
+                book.position,
+                book.total,
+                book.remaining()
+            );
+        }
+        if book.moved {
+            println!("    found in a new place, so your position moved with it");
+        }
+        if book.files_changed {
+            println!(
+                "    WARNING: its files changed, so your place may be wrong. \
+                 Confirm or correct it with `acidburn set`"
+            );
+        }
+        if files {
+            for (number, file) in book.files.iter().enumerate() {
+                println!("    {:>3}. {file}", number + 1);
+            }
+        }
+    }
+    for book in &listing.missing {
+        println!("{}{}", book.title, current_mark(book.is_current));
+        println!("    not in the library; place kept at {}", book.position);
+    }
+    for problem in &listing.problems {
+        eprintln!("Skipped {problem}");
+    }
+    Ok(())
+}
+
+fn set(app: &mut App, book: &str, position: Position) -> Result<(), Box<dyn StdError>> {
+    let status = app.set_position(book, position, measuring)?;
+    println!(
+        "{}: now at {} of {}",
+        status.title, status.position, status.total
+    );
+    Ok(())
+}
+
+fn next(
+    app: &mut App,
+    book: Option<String>,
+    length: Option<Length>,
+    export: &ExportArgs,
+) -> Result<(), Box<dyn StdError>> {
+    let (book, length) = match (book, length) {
+        (Some(text), None) => book_or_length(app, text)?,
+        both => both,
+    };
+    let mut options = app.settings()?.export;
+    export.apply(&mut options);
+    // Ctrl+C ends the whole program, so there is nothing to cancel.
+    let cancel = CancelToken::new();
+    let result = with_progress("Exporting", |progress| {
+        let book = book.as_deref();
+        app.export_next(book, length, &options, &cancel, measuring, progress)
+    });
+    let exported = result.map_err(|e| match e {
+        Error::NoDefaultLength => {
+            let typed = if book.is_some() { "<book> " } else { "" };
+            format!(
+                "{e}. Type one, as in `acidburn next {typed}45m`, or save one with \
+                 `acidburn config --length 45m`"
+            )
+            .into()
+        }
+        e => name_a_book(e, "next <book> <length>"),
+    })?;
+    let chunk = &exported.chunk;
+    for file in &chunk.files {
+        println!("Created {}", file.display());
+    }
+    println!(
+        "{}: {} to {} ({})",
+        exported.title,
+        chunk.start,
+        chunk.end,
+        chunk.listening_time()
+    );
+    if exported.is_end_of_book() {
+        println!("That is the end of the book.");
+    }
+    Ok(())
+}
+
+fn listened(app: &mut App, book: Option<&str>, length: Length) -> Result<(), Box<dyn StdError>> {
+    let (title, position) = app
+        .listened(book, length)
+        .map_err(|e| name_a_book(e, "listened <book> <length>"))?;
+    println!("{title}: now at {position}");
+    Ok(())
+}
+
+fn undo(app: &mut App, book: Option<&str>) -> Result<(), Box<dyn StdError>> {
+    let (title, chunk) = app.undo(book).map_err(|e| name_a_book(e, "undo <book>"))?;
+    println!("{title}: back at {}", chunk.previous_position);
+    println!("Run `acidburn clean` to delete files you no longer need.");
+    Ok(())
+}
+
+fn load(
+    app: &mut App,
+    book: Option<&str>,
+    delete_others: bool,
+    no_eject: bool,
+) -> Result<(), Box<dyn StdError>> {
+    let cancel = CancelToken::new();
+    let result = with_progress("Loading", |progress| {
+        let approved = if delete_others {
+            app.other_files()?
+        } else {
+            Vec::new()
+        };
+        app.load(book, &approved, &cancel, progress)
+    });
+    let loaded = result.map_err(|e| -> Box<dyn StdError> {
+        match e {
+            Error::NoHeadphones => {
+                format!("{e}. Plug them in and run `acidburn config --headphones <folder>`").into()
+            }
+            Error::HeadphonesNotFound => format!(
+                "{e}. If they were formatted, set them up again with `acidburn config \
+                 --headphones <folder>`"
+            )
+            .into(),
+            Error::OtherFiles(_) => format!(
+                "{e}. Move them somewhere else, or delete them with `acidburn load \
+                 --delete-others`"
+            )
+            .into(),
+            Error::NoChunks(_) => {
+                format!("{e}. Export a workout first with `acidburn next`").into()
+            }
+            Error::ExportGone(_) => format!(
+                "{e}. To make the workout again, run `acidburn undo` and then \
+                 `acidburn next`"
+            )
+            .into(),
+            e => name_a_book(e, "load <book>"),
+        }
+    })?;
+    if loaded.removed > 0 {
+        let files = if loaded.removed == 1 { "file" } else { "files" };
+        println!("Removed {} old {files}", loaded.removed);
+    }
+    for file in &loaded.files {
+        println!("Loaded {}", file.display());
+    }
+    let ejected = if no_eject {
+        Ejected::Unsupported
+    } else {
+        app.eject(&loaded)
+    };
+    let unplug = match ejected {
+        Ejected::Yes => "You can unplug them now.",
+        Ejected::Unsupported | Ejected::Failed(_) => "Eject them before you unplug them.",
+    };
+    println!("{}: ready. {unplug}", loaded.title);
+    if let Ejected::Failed(reason) = ejected {
+        eprintln!("Could not eject them: {reason}");
+    }
+    Ok(())
+}
+
+/// Fails if some files could not be deleted, after saying which.
+fn clean(
+    app: &mut App,
+    book: Option<&str>,
+    all: bool,
+    dry_run: bool,
+) -> Result<ExitCode, Box<dyn StdError>> {
+    let options = CleanOptions {
+        include_last: all,
+        dry_run,
+    };
+    let cleaned = app.clean(book.map(BookRef::Named), options)?;
+    let (deleted, freed) = if dry_run {
+        ("Would delete", "would free")
+    } else {
+        ("Deleted", "freed")
+    };
+    for file in &cleaned.files {
+        println!("{deleted} {}", file.path.display());
+    }
+    let prefix = cleaned.title.as_ref().map(|title| format!("{title}: "));
+    let prefix = prefix.unwrap_or_default();
+    let count = cleaned.files.len();
+    if count > 0 {
+        let files = if count == 1 { "file" } else { "files" };
+        let space = size(cleaned.total_bytes());
+        println!("{prefix}{count} {files}, {freed} {space}");
+    } else if cleaned.failed.is_empty() {
+        println!("{prefix}nothing to delete");
+    }
+    for problem in &cleaned.failed {
+        eprintln!("Could not clean {problem}");
+    }
+    if !cleaned.failed.is_empty() {
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn measuring(title: &str) {
+    eprintln!("Measuring \"{title}\"...");
 }
 
 /// Shows how far `work` is, if someone is looking.

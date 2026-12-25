@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // The helpers count as code outside tests.
+
 use std::path::Path;
 use std::process::{Command, Output};
 

@@ -32,6 +32,12 @@ pub enum Error {
     NoDefaultLength,
     #[error("\"{0}\" is finished")]
     Finished(String),
+    /// The cuts do not fit the book, which would be a mistake in Acidburn.
+    #[error(
+        "part of this workout would have had no audio, which should never happen. Nothing was \
+         exported, and your place has not moved"
+    )]
+    EmptyPart,
     #[error("{position} is past the end of the book, which is {length} long")]
     PastEnd { position: Position, length: Length },
     #[error("nothing has been exported from \"{0}\" yet")]
