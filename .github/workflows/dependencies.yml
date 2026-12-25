@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
   # Security problems are also found in packages that did not change.
   schedule:
     - cron: "17 6 * * 1"
