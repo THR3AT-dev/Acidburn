@@ -577,24 +577,20 @@ impl Window {
             heard => Length::from_ms(heard * MINUTE_MS).min(length),
         };
         let (mut save, mut close) = (false, false);
-        Frame::new()
-            .fill(style::PANEL)
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label("How much of the last workout did you hear?");
-                ui.add(Slider::new(heard, 0..=all).suffix(" min").smart_aim(false));
-                let place = match time(*heard) {
-                    Length::ZERO => chunk.previous_position,
-                    heard => (chunk.start + chunk.speed.book_time(heard)).min(chunk.end),
-                };
-                ui.label(dim(format!("The next one then starts near {place}.")));
-                ui.horizontal(|ui| {
-                    save = ui.button("Save").clicked();
-                    close = link(ui, "Cancel").clicked();
-                });
+        question().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label("How much of the last workout did you hear?");
+            ui.add(Slider::new(heard, 0..=all).suffix(" min").smart_aim(false));
+            let place = match time(*heard) {
+                Length::ZERO => chunk.previous_position,
+                heard => (chunk.start + chunk.speed.book_time(heard)).min(chunk.end),
+            };
+            ui.label(dim(format!("The next one then starts near {place}.")));
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                close = link(ui, "Cancel").clicked();
             });
+        });
         let heard = time(*heard);
         if save {
             let book = book.id;
@@ -637,7 +633,7 @@ impl Window {
                 if go(ui, is_set_up, "Send to Headphones").clicked() {
                     let request = Request::SendMusic {
                         playlist,
-                        length: Length::from_ms(u64::from(self.minutes) * MINUTE_MS),
+                        length: from_minutes(self.minutes),
                         approved: Vec::new(),
                         cancel: CancelToken::new(),
                     };
@@ -669,7 +665,7 @@ impl Window {
                 self.heard = None;
                 let request = Request::Start {
                     book: book.id,
-                    length: Length::from_ms(u64::from(self.minutes) * MINUTE_MS),
+                    length: from_minutes(self.minutes),
                     to_headphones,
                     approved: Vec::new(),
                     cancel: CancelToken::new(),
@@ -686,35 +682,31 @@ impl Window {
         let Some(files) = &self.others else { return };
         let bytes = files.iter().map(|file| file.bytes).sum();
         let (mut delete, mut close) = (false, false);
-        Frame::new()
-            .fill(style::PANEL)
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.colored_label(
-                    WARNING,
-                    format!(
-                        "On the headphones, but not from Acidburn: {}",
-                        files_of(files.len(), bytes)
-                    ),
-                );
-                for file in files.iter().take(SHOWN) {
-                    ui.add(egui::Label::new(small(&file.path)).truncate());
-                }
-                if files.len() > SHOWN {
-                    let all: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
-                    ui.label(dim(format!("and {} more", files.len() - SHOWN)))
-                        .on_hover_text(all.join("\n"));
-                }
-                ui.label(dim(
-                    "Sending deletes this for good. Copy what you want to keep first.",
-                ));
-                ui.horizontal(|ui| {
-                    delete = ui.button("Delete and send").clicked();
-                    close = link(ui, "Cancel").clicked();
-                });
+        question().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.colored_label(
+                WARNING,
+                format!(
+                    "On the headphones, but not from Acidburn: {}",
+                    files_of(files.len(), bytes)
+                ),
+            );
+            for file in files.iter().take(SHOWN) {
+                ui.add(egui::Label::new(small(&file.path)).truncate());
+            }
+            if files.len() > SHOWN {
+                let all: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+                ui.label(dim(format!("and {} more", files.len() - SHOWN)))
+                    .on_hover_text(all.join("\n"));
+            }
+            ui.label(dim(
+                "Sending deletes this for good. Copy what you want to keep first.",
+            ));
+            ui.horizontal(|ui| {
+                delete = ui.button("Delete and send").clicked();
+                close = link(ui, "Cancel").clicked();
             });
+        });
         if delete {
             let files = self.others.take().unwrap_or_default();
             if let Some(request) = self.last.take() {
@@ -730,7 +722,7 @@ impl Window {
             .state
             .as_ref()
             .map_or(Speed::NORMAL, |state| state.settings.export.speed);
-        let length = Length::from_ms(u64::from(self.minutes) * MINUTE_MS);
+        let length = from_minutes(self.minutes);
         let end = book.position + speed.book_time(length);
         if book.is_finished() {
             String::new()
@@ -1032,6 +1024,14 @@ fn padded(x: i8, y: i8) -> Frame {
         .inner_margin(Margin::symmetric(x, y))
 }
 
+/// The box around something that the user is asked.
+fn question() -> Frame {
+    Frame::new()
+        .fill(style::PANEL)
+        .corner_radius(8)
+        .inner_margin(12)
+}
+
 fn fraction(book: &BookStatus) -> f64 {
     book.position.as_ms() as f64 / book.total.as_ms().max(1) as f64
 }
@@ -1040,6 +1040,10 @@ fn fraction(book: &BookStatus) -> f64 {
 fn minutes(length: Length) -> u32 {
     let minutes = (length.as_ms() + MINUTE_MS / 2) / MINUTE_MS;
     minutes.try_into().unwrap_or(u32::MAX)
+}
+
+fn from_minutes(minutes: u32) -> Length {
+    Length::from_ms(u64::from(minutes) * MINUTE_MS)
 }
 
 /// Suggests a folder for the workouts if there is none.
@@ -1103,7 +1107,7 @@ fn options(ui: &mut Ui, settings: &mut Settings) {
         .clamp_existing_to_range(false)
         .suffix(" min");
     if number(ui, "Usual workout length", value) {
-        settings.workout_length = Some(Length::from_ms(u64::from(usual) * MINUTE_MS));
+        settings.workout_length = Some(from_minutes(usual));
     }
 
     let export = &mut settings.export;
@@ -1132,7 +1136,7 @@ fn options(ui: &mut Ui, settings: &mut Settings) {
         .range(0..=120)
         .custom_formatter(or_off("min"));
     if number(ui, "Split into files of", value) {
-        export.part_length = (part > 0).then(|| Length::from_ms(u64::from(part) * MINUTE_MS));
+        export.part_length = (part > 0).then(|| from_minutes(part));
     }
 
     let mut at_pause = export.ending == Ending::Pause;
