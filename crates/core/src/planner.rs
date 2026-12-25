@@ -2,10 +2,10 @@
 
 use std::ops::RangeInclusive;
 
-use crate::Result;
 use crate::options::{Ending, ExportOptions};
 use crate::parallel::parallel;
 use crate::time::{Length, Position};
+use crate::{Error, Result};
 
 /// A stretch of one source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +129,21 @@ pub fn cut(
     }
     ends.push(end);
     Ok(Some(Cuts { start, ends }))
+}
+
+/// Plans every part of a chunk. Fails if one would have no audio: leaving it out would move the
+/// position past something that was never exported.
+pub fn plan_parts(files: &[Length], cuts: &Cuts) -> Result<Vec<Plan>> {
+    let mut from = cuts.start;
+    let mut parts = Vec::new();
+    for &to in &cuts.ends {
+        let part = plan(files, from, to.since(from))
+            .filter(|part| !part.segments.is_empty())
+            .ok_or(Error::EmptyPart)?;
+        parts.push(part);
+        from = to;
+    }
+    Ok(parts)
 }
 
 /// Plans a chunk starting at `start`, stopping at the end of the book.
@@ -258,6 +273,25 @@ mod tests {
         assert_eq!(cuts(0, 300_000), [0; 0]);
     }
 
+    #[test]
+    fn a_part_without_audio_is_an_error() {
+        let files = [Length::from_secs(60), Length::from_secs(60)];
+        let parts = |ends: &[u64]| {
+            let cuts = Cuts {
+                start: secs(30),
+                ends: ends.iter().copied().map(secs).collect(),
+            };
+            plan_parts(&files, &cuts)
+        };
+        let planned = parts(&[90, 120]).unwrap();
+        assert_eq!(planned.len(), 2);
+        assert_eq!((planned[1].start, planned[1].end), (secs(90), secs(120)));
+        // The second part lies past the end of the book.
+        assert!(matches!(parts(&[120, 150]), Err(Error::EmptyPart)));
+        // The second part has no length.
+        assert!(matches!(parts(&[90, 90]), Err(Error::EmptyPart)));
+    }
+
     fn secs(seconds: u64) -> Position {
         Position::from_ms(seconds * 1000)
     }
@@ -341,6 +375,7 @@ mod tests {
             assert!(end <= on_time + reach, "{case}: {cuts:?}");
         }
 
+        assert!(plan_parts(&[total], &cuts).is_ok(), "{case}: {cuts:?}");
         let mut from = start;
         for &to in &cuts.ends {
             assert!(to > from, "{case}: {cuts:?}");
@@ -492,11 +527,11 @@ mod tests {
         // Only a cut between parts fails here.
         let failed = cut(Position::START, total, ten, &split, |target, _| {
             if target == secs(120) {
-                Err(crate::Error::NotConfigured("test"))
+                Err(Error::NotConfigured("test"))
             } else {
                 Ok(target)
             }
         });
-        assert!(failed.is_err());
+        assert!(matches!(failed, Err(Error::NotConfigured("test"))));
     }
 }

@@ -247,22 +247,21 @@ mod tests {
 
     #[test]
     fn a_temporary_folder_removes_itself_and_its_files() {
-        let output = std::env::temp_dir().join(format!("acidburn-test-{}", std::process::id()));
-        fs::create_dir_all(&output).unwrap();
-        let temp = TempDir::new(&output).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path();
+        let temp = TempDir::new(output).unwrap();
         fs::write(temp.0.join("0.mp3"), "unfinished").unwrap();
         fs::write(temp.0.join("1.mp3"), "finished").unwrap();
         fs::rename(temp.0.join("1.mp3"), output.join("done.mp3")).unwrap();
         // It is recent, so another process may be using it.
-        remove_abandoned(&output);
+        remove_abandoned(output);
         assert!(temp.0.join("0.mp3").exists());
 
         drop(temp);
-        let left: Vec<_> = fs::read_dir(&output)
+        let left: Vec<_> = fs::read_dir(output)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        fs::remove_dir_all(&output).unwrap();
         assert_eq!(left, ["done.mp3"]);
     }
 

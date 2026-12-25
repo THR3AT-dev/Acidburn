@@ -16,11 +16,16 @@ pub fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) ->
                     items.get(index).map(|item| (index, item))
                 } {
                     let result = work(item);
+                    #[expect(
+                        clippy::unwrap_used,
+                        reason = "nothing panics while holding the lock"
+                    )]
                     results.lock().unwrap().push((index, result));
                 }
             });
         }
     });
+    #[expect(clippy::unwrap_used, reason = "nothing panics while holding the lock")]
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|(index, _)| *index);
     results.into_iter().map(|(_, result)| result).collect()

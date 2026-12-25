@@ -14,7 +14,7 @@ use crate::music::{self, LoadedMusic, MusicListing};
 use crate::options::ExportOptions;
 use crate::parallel::parallel;
 use crate::probe::{self, Probe};
-use crate::state::{Album, Book, BookFile, Chunk, Settings, Store};
+use crate::state::{Album, Book, BookFile, Chunk, Settings, Store, path_text};
 use crate::time::{Length, Position};
 use crate::{Error, Result, pause, planner};
 
@@ -253,7 +253,9 @@ impl App {
         let (_, scan) = self.scan_with_tags(&CancelToken::new())?;
         let mut titles = self.titles(&scan.books)?;
         let found = pick_found(query, &scan.books, &titles, matching)?;
-        Ok(titles.remove(&found.path).unwrap_or_default())
+        Ok(titles
+            .remove(&found.path)
+            .unwrap_or_else(|| found.title.clone()))
     }
 
     /// Sets the place in a book. This also confirms it, if the book's files had changed.
@@ -331,12 +333,7 @@ impl App {
         )?
         .ok_or_else(|| Error::Finished(title.clone()))?;
         let (start, end) = (cuts.start, cuts.end());
-        let mut from = start;
-        let mut parts = Vec::new();
-        for to in cuts.ends {
-            parts.extend(planner::plan(&durations, from, to.since(from)));
-            from = to;
-        }
+        let parts = planner::plan_parts(&durations, &cuts)?;
 
         let number = self
             .store
@@ -448,16 +445,13 @@ impl App {
         };
         let folder = existing_dir(folder)?;
         let settings = self.store.settings()?;
-        let others = [
-            settings.library_dir,
-            settings.output_dir,
-            settings.music_dir,
-        ];
-        if others.contains(&Some(folder.clone())) {
+        if folders(&settings).any(|other| other == folder) {
             return Err(Error::InvalidSetting(
                 "the headphones cannot be the library, output or music folder".into(),
             ));
         }
+        // Checked before `set_up` writes to the folder.
+        path_text(&folder)?;
         let headphones = headphones::set_up(&folder, self.store.random_id()?)?;
         self.store.save_headphones(Some(&headphones))
     }
@@ -491,15 +485,9 @@ impl App {
     /// Folders that are never emptied, even if they are on the headphones.
     fn kept_folders(&self) -> Result<Vec<PathBuf>> {
         let settings = self.store.settings()?;
-        Ok([
-            settings.library_dir,
-            settings.output_dir,
-            settings.music_dir,
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .collect())
+        Ok(folders(&settings)
+            .filter_map(|dir| std::fs::canonicalize(dir).ok())
+            .collect())
     }
 
     /// Empties the headphones and puts the last chunk of a book on them. If there are other
@@ -537,12 +525,10 @@ impl App {
     /// The playlists in [`Settings::music_dir`], without measuring their songs.
     pub fn playlists(&self) -> Result<MusicListing> {
         let settings = self.store.settings()?;
-        let root = settings.music_dir.ok_or(Error::NotConfigured("music"))?;
-        let others: Vec<&Path> = [&settings.library_dir, &settings.output_dir]
-            .into_iter()
-            .filter_map(|dir| dir.as_deref())
-            .collect();
-        music::playlists(&root, &others)
+        let root = settings.music_dir.as_deref();
+        let root = root.ok_or(Error::NotConfigured("music"))?;
+        let others: Vec<&Path> = folders(&settings).filter(|dir| *dir != root).collect();
+        music::playlists(root, &others)
     }
 
     /// Empties the headphones and puts shuffled songs on them: enough for `length`, and one
@@ -622,15 +608,11 @@ impl App {
 
     fn scan(&self) -> Result<(PathBuf, library::Scan)> {
         let settings = self.store.settings()?;
-        let root = settings
-            .library_dir
-            .ok_or(Error::NotConfigured("library"))?;
-        let others: Vec<&Path> = [&settings.output_dir, &settings.music_dir]
-            .into_iter()
-            .filter_map(|dir| dir.as_deref())
-            .collect();
-        let scan = library::scan(&root, &others)?;
-        Ok((root, scan))
+        let root = settings.library_dir.as_deref();
+        let root = root.ok_or(Error::NotConfigured("library"))?;
+        let others: Vec<&Path> = folders(&settings).filter(|dir| *dir != root).collect();
+        let scan = library::scan(root, &others)?;
+        Ok((root.to_owned(), scan))
     }
 
     /// Finds the books, titled by their tags. Reads those of new and changed files first, so
@@ -733,7 +715,8 @@ impl App {
         let synced = self.sync(&root, found, &gone, cancel, || measuring(found))?;
         // Following a moved book can free up a title.
         let title = self.titles(&scan.books)?.remove(&found.path);
-        Ok((root, title.unwrap_or_default(), synced))
+        let title = title.unwrap_or_else(|| found.title.clone());
+        Ok((root, title, synced))
     }
 
     /// Finds a book that was used before in the library. If it was moved, this follows it.
@@ -815,13 +798,15 @@ impl App {
                 use_albums(&mut scan.books, &self.store.albums()?);
                 self.titles(&scan.books)?
             }
-            Err(_) => {
+            // The library is missing, or none is set.
+            Err(Error::NotConfigured(_) | Error::Io { .. }) => {
                 let books: Vec<_> = saved
                     .iter()
                     .map(|book| (book.title.as_str(), book.path.as_str()))
                     .collect();
                 titles_by_path(&books)
             }
+            Err(e) => return Err(e),
         };
         // A book that is gone and back at the start has no unique title.
         let with_title = |book: Book| {
@@ -834,12 +819,7 @@ impl App {
             BookRef::Named(query) => query,
         };
         saved.retain(|book| titles.contains_key(&book.path));
-        let book = pick(query, saved.iter().collect(), |book| Names {
-            unique: &titles[&book.path],
-            title: &book.title,
-            path: &book.path,
-        })?;
-        Ok((titles[&book.path].clone(), book.clone()))
+        pick_saved(query, &saved, &titles)
     }
 
     /// Like [`Self::find_saved`], but if nothing matches, also looks at books that are gone
@@ -855,12 +835,7 @@ impl App {
             .map(|book| (book.title.as_str(), book.path.as_str()))
             .collect();
         let titles = titles_by_path(&books);
-        let book = pick(query, saved.iter().collect(), |book| Names {
-            unique: &titles[&book.path],
-            title: &book.title,
-            path: &book.path,
-        })?;
-        Ok((titles[&book.path].clone(), book.clone()))
+        pick_saved(query, &saved, &titles)
     }
 
     /// Brings the stored file list up to date, measuring only what changed.
@@ -960,6 +935,17 @@ impl App {
     }
 }
 
+/// The folders that are set.
+fn folders(settings: &Settings) -> impl Iterator<Item = &Path> {
+    [
+        &settings.library_dir,
+        &settings.output_dir,
+        &settings.music_dir,
+    ]
+    .into_iter()
+    .filter_map(|dir| dir.as_deref())
+}
+
 fn existing_dir(dir: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(dir).map_err(Error::io(dir))?;
     if !absolute.is_dir() {
@@ -1027,6 +1013,21 @@ fn pick_found<'a>(
         path: &book.path,
     };
     pick_by(query, books.iter().collect(), names, matching)
+}
+
+/// Picks a book that was used before, and returns it with its unique title. `titles` has those
+/// of all `books`, by path.
+fn pick_saved(
+    query: &str,
+    books: &[Book],
+    titles: &HashMap<String, String>,
+) -> Result<(String, Book)> {
+    let book = pick(query, books.iter().collect(), |book| Names {
+        unique: &titles[&book.path],
+        title: &book.title,
+        path: &book.path,
+    })?;
+    Ok((titles[&book.path].clone(), book.clone()))
 }
 
 /// Picks the item whose unique title equals the query, or else the only one whose plain
@@ -1103,6 +1104,33 @@ mod tests {
 
     fn pick_path(query: &str, books: &[[&'static str; 3]]) -> Result<&'static str> {
         pick(query, books.to_vec(), names_of).map(|book| book[2])
+    }
+
+    #[test]
+    fn a_database_error_is_not_taken_for_a_missing_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::open(Some(dir.path().to_owned())).unwrap();
+        // No library is set, so only the saved books count.
+        assert!(matches!(app.undo("dune"), Err(Error::NoSuchBook(_))));
+        rusqlite::Connection::open(dir.path().join("acidburn.db"))
+            .unwrap()
+            .execute("INSERT INTO settings VALUES ('library_dir', x'ff')", [])
+            .unwrap();
+        assert!(matches!(app.undo("dune"), Err(Error::Database(_))));
+    }
+
+    /// Only Linux surely allows such a folder name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_headphones_are_left_untouched() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::open(Some(dir.path().join("data"))).unwrap();
+        let folder = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir(&folder).unwrap();
+        let refused = app.set_headphones(Some(&folder));
+        assert!(matches!(refused, Err(Error::InvalidSetting(_))));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     }
 
     #[test]

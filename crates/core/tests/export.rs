@@ -1,5 +1,7 @@
 //! End-to-end tests using real ffmpeg and the LibriVox recordings in `fixtures/`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)] // The helpers count as code outside tests.
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -244,12 +246,8 @@ fn undo_and_listened_correct_the_position() {
             .as_ms(),
         3 * MINUTE
     );
-    assert!(
-        setup
-            .app
-            .listened(Some(book), Length::from_ms(3 * MINUTE))
-            .is_err()
-    );
+    let too_long = setup.app.listened(Some(book), Length::from_ms(3 * MINUTE));
+    assert!(matches!(too_long, Err(Error::LongerThanChunk { .. })));
     let third = setup.next(book, MINUTE).unwrap();
     assert_eq!(
         (third.chunk.start.as_ms(), third.chunk.number),
@@ -342,7 +340,8 @@ fn a_failed_export_keeps_the_position_and_leaves_no_files() {
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert!(setup.next("book", 5_000).is_err());
+    let failed = setup.next("book", 5_000);
+    assert!(matches!(failed, Err(Error::Ffmpeg(_))), "{failed:?}");
     assert_eq!(setup.position("Book"), 5_000);
     let outputs = std::fs::read_dir(setup.dir.path().join("out")).unwrap();
     assert_eq!(outputs.count(), 1);
@@ -402,7 +401,8 @@ fn stops_until_the_place_is_confirmed_when_the_files_change() {
 
     // A place that is refused confirms nothing.
     let past_end = Position::from_ms(MINUTE);
-    assert!(setup.app.set_position("book", past_end, |_| ()).is_err());
+    let refused = setup.app.set_position("book", past_end, |_| ());
+    assert!(matches!(refused, Err(Error::PastEnd { .. })));
     assert_needs_checking(&mut setup, "book", 3_000);
 
     // The same place confirms it.
@@ -1215,7 +1215,8 @@ fn the_book_used_last_is_the_default() {
     // Matching alone, and commands that fail, change nothing.
     assert_eq!(setup.app.match_book("two").unwrap(), "Two");
     let past_end = Position::from_ms(10 * MINUTE);
-    assert!(setup.app.set_position("two", past_end, |_| ()).is_err());
+    let refused = setup.app.set_position("two", past_end, |_| ());
+    assert!(matches!(refused, Err(Error::PastEnd { .. })));
     assert_eq!(current_titles(&mut setup), ["One"]);
 
     let start = Position::from_ms(MINUTE);

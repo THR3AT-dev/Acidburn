@@ -27,7 +27,14 @@ thiserror = "2"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
+# Shipped code reports errors instead of crashing. `clippy.toml` exempts tests.
+unwrap_used = "warn"
+expect_used = "warn"
+# Leftovers of unfinished work.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 # The audio comparison tests are very slow without this. It is only for our own code, because
 # optimizing the hundreds of packages that the window needs takes far longer than it saves.

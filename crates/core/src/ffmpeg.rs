@@ -182,7 +182,9 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| missing(Path::new(command.get_program()), e))?;
+    #[expect(clippy::expect_used, reason = "`stdout` is set to a pipe just above")]
     let stdout = child.stdout.take().expect("stdout is piped");
+    #[expect(clippy::expect_used, reason = "`stderr` is set to a pipe just above")]
     let mut stderr = child.stderr.take().expect("stderr is piped");
     // Read both pipes at once, or ffmpeg could block on a full one.
     let errors = std::thread::spawn(move || {

@@ -2,6 +2,9 @@
 //!
 //! [`App`] is the entry point for user interfaces.
 
+// Printing belongs to the user interfaces.
+#![warn(clippy::print_stdout, clippy::print_stderr)]
+
 mod app;
 mod cancel;
 mod cleaner;

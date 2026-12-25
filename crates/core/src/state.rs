@@ -208,11 +208,9 @@ impl Store {
     }
 
     pub fn save_settings(&mut self, settings: &Settings) -> Result<()> {
-        let text = |path: &Option<PathBuf>| match path {
-            None => Ok(None),
-            Some(path) => path.to_str().map(|s| Some(s.to_owned())).ok_or_else(|| {
-                Error::InvalidSetting(format!("{} is not valid Unicode", path.display()))
-            }),
+        let text = |path: &Option<PathBuf>| {
+            let text = path.as_deref().map(path_text).transpose()?;
+            Ok::<_, Error>(text.map(str::to_owned))
         };
         let length = |length: Option<Length>| length.map(|length| length.as_ms().to_string());
         let export = &settings.export;
@@ -270,7 +268,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO settings (key, value)
                  VALUES ('headphones_id', ?1), ('headphones_folder', ?2)",
-                [&headphones.id, &*headphones.folder.to_string_lossy()],
+                [&*headphones.id, path_text(&headphones.folder)?],
             )?;
         }
         tx.commit()?;
@@ -548,7 +546,7 @@ impl Store {
         for (index, file) in chunk.files.iter().enumerate() {
             tx.execute(
                 "INSERT INTO chunk_files (chunk_id, part, path) VALUES (?1, ?2, ?3)",
-                params![chunk_id, index + 1, file.to_string_lossy()],
+                params![chunk_id, index + 1, path_text(file)?],
             )?;
         }
         make_current(&tx, book_id)?;
@@ -616,6 +614,13 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Paths are saved as text. One that is not valid Unicode is refused, because it could only be
+/// saved as a slightly different path.
+pub fn path_text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error::InvalidSetting(format!("{} is not valid Unicode", path.display())))
 }
 
 fn version(db: &Connection) -> Result<usize> {
@@ -720,12 +725,16 @@ fn last_chunk(db: &Connection, book_id: i64) -> Result<Option<(i64, Chunk)>> {
              WHERE book_id = ?1 AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
             [book_id],
             |row| {
+                // Guessing a speed would make `listened` work out a wrong place.
+                let percent: u32 = row.get(5)?;
+                let speed = Speed::from_percent(percent)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(5, percent.into()))?;
                 let chunk = Chunk {
                     number: row.get(1)?,
                     start: row.get(2)?,
                     end: row.get(3)?,
                     previous_position: row.get(4)?,
-                    speed: Speed::from_percent(row.get(5)?).unwrap_or_default(),
+                    speed,
                     files: Vec::new(),
                 };
                 Ok((row.get::<_, i64>(0)?, chunk))
@@ -810,11 +819,63 @@ mod tests {
         let mut store = Store::open(&dir.path().join("a.db")).unwrap();
         let id = store.book("one", "One").unwrap().id;
         // The end is not after the start, so the second statement fails.
-        assert!(store.record_chunk(id, &chunk(1, 0, 0)).is_err());
+        let empty = store.record_chunk(id, &chunk(1, 0, 0));
+        assert!(matches!(empty, Err(Error::Database(_))));
         let mut backwards = chunk(1, 2_000, 1_000);
         backwards.previous_position = ms(0);
-        assert!(store.record_chunk(id, &backwards).is_err());
+        let backwards = store.record_chunk(id, &backwards);
+        assert!(matches!(backwards, Err(Error::Database(_))));
         assert_eq!(store.book("one", "One").unwrap().position, ms(0));
+    }
+
+    #[test]
+    fn a_chunk_with_an_impossible_speed_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let id = store.book("one", "One").unwrap().id;
+        store
+            .db
+            .execute(
+                "INSERT INTO chunks (book_id, number, start_ms, end_ms, previous_position_ms,
+                                     speed_percent, created_at)
+                 VALUES (?1, 1, 0, 1000, 0, 1000, 'then')",
+                [id],
+            )
+            .unwrap();
+        assert!(matches!(store.last_chunk(id), Err(Error::Database(_))));
+    }
+
+    /// Only Linux surely allows such a path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paths_that_are_not_unicode_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let id = store.book("one", "One").unwrap().id;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/caf\xe9"));
+
+        let mut with_path = chunk(1, 0, 1_000);
+        with_path.files.push(path.clone());
+        let recorded = store.record_chunk(id, &with_path);
+        assert!(matches!(recorded, Err(Error::InvalidSetting(_))));
+        assert_eq!(store.book("one", "One").unwrap().position, ms(0));
+        assert_eq!(store.last_chunk(id).unwrap(), None);
+
+        let headphones = Headphones {
+            id: "abc".into(),
+            folder: path.clone(),
+        };
+        let saved = store.save_headphones(Some(&headphones));
+        assert!(matches!(saved, Err(Error::InvalidSetting(_))));
+        assert_eq!(store.headphones().unwrap(), None);
+
+        let settings = Settings {
+            library_dir: Some(path),
+            ..Settings::default()
+        };
+        let saved = store.save_settings(&settings);
+        assert!(matches!(saved, Err(Error::InvalidSetting(_))));
     }
 
     #[test]
@@ -1041,7 +1102,8 @@ mod tests {
 
         // Nothing happens to a book that has nothing to undo, or whose export is rejected.
         assert_eq!(store.undo(two).unwrap(), None);
-        assert!(store.record_chunk(two, &chunk(1, 0, 1_000)).is_err());
+        let rejected = store.record_chunk(two, &chunk(1, 0, 1_000));
+        assert!(matches!(rejected, Err(Error::PositionConflict)));
         assert_eq!(current(&store), Some(one));
 
         store.confirm_position(two, ms(5_000)).unwrap();
@@ -1122,7 +1184,7 @@ mod tests {
             "this is not a database, just some text".repeat(50),
         )
         .unwrap();
-        assert!(Store::open(&damaged).is_err());
+        assert!(matches!(Store::open(&damaged), Err(Error::Database(_))));
 
         let newer = dir.path().join("newer.db");
         Connection::open(&newer)

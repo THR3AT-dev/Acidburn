@@ -64,10 +64,14 @@ fn visit(root: &Path, dir: &Path, ignore: &[&Path], scan: &mut Scan) {
     };
     let mut files: Vec<String> = Vec::new();
     let mut folders = Vec::new();
-    for path in entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-    {
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                scan.skipped.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
         let hidden = path
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with('.'));
