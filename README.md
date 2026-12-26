@@ -48,6 +48,8 @@ cargo install --path crates/cli   # the command line, if you want it too
 
 ## The window
 
+<img src="assets/screenshots/window.png" width="320" alt="The main window: The Art of War continues at 0:30:15, with a slider for the length and the Send to Headphones button">
+
 1. Plug in your headphones and start Acidburn. The first time, it asks for the folders below.
 2. Choose a book, and a length with the slider.
 3. Click **Send to Headphones**, and wait until it says that it is ready.
@@ -59,6 +61,8 @@ The folders are:
 - **Workouts:** where the files for your headphones are made.
 - **Music:** a folder with your music, if you want that too. You can also add it later.
 - **Headphones:** the drive they show up as when plugged in. You can also add them later.
+
+<img src="assets/screenshots/settings.png" width="320" alt="The settings: the four folders, then the usual length, speed, repeating, splitting and ending at a pause">
 
 **Send to Headphones** makes the next part, copies it, checks the copy and ejects the headphones. On Windows, eject them yourself.
 
@@ -72,6 +76,8 @@ Your place in the book only moves if the workout gets to the headphones. If you 
 - **Settings** also has the playback speed, splitting, and deleting old workouts. [Options](#options) explains them.
 
 ### Music
+
+<img src="assets/screenshots/music.png" width="320" alt="The main window with Music chosen: three playlists, and a slider for the length">
 
 Click **Music** to take songs instead of a book. Each folder of songs in your music folder is a playlist, and songs in no folder are one playlist together.
 
