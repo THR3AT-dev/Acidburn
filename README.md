@@ -48,7 +48,7 @@ cargo install --path crates/cli   # the command line, if you want it too
 
 ## The window
 
-<img src="assets/screenshots/window.png" width="320" alt="The main window: The Art of War continues at 0:30:15, with a slider for the length and the Send to Headphones button">
+<img src="assets/screenshots/window.png" width="320" alt="The main window: The Art of War continues at 0:30:15 and shows when the last workout was made, with a slider for the length and the Send to Headphones button">
 
 1. Plug in your headphones and start Acidburn. The first time, it asks for the folders below.
 2. Choose a book, and a length with the slider.
