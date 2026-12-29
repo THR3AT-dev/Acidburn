@@ -70,6 +70,8 @@ The headphones are emptied each time, so only the new workout is on them. If the
 
 Your place in the book only moves if the workout gets to the headphones. If you cancel, or the cable comes loose, you can simply try again.
 
+Under your place in the book, the window shows the date and time the last workout was made, so you can tell whether you already took one today. `acidburn list` shows it too.
+
 - **Didn't finish it?** sets your place by how much of the last workout you heard. Choose 0 minutes to go back to before it.
 - **Send it again** copies the last workout once more, without moving your place.
 - **Only make the file** leaves the workout in the Workouts folder. This does move your place.

@@ -69,6 +69,8 @@ pub struct BookStatus {
     /// The last workout that was not undone, which [`App::listened`], [`App::undo`] and
     /// [`App::load`] are about.
     pub last_chunk: Option<Chunk>,
+    /// When that was made, as `2026-12-29 18:05` in local time.
+    pub last_chunk_time: Option<String>,
 }
 
 impl BookStatus {
@@ -219,6 +221,7 @@ impl App {
                 moved: synced.moved,
                 is_current: current == Some(synced.book.id),
                 last_chunk: self.store.last_chunk(synced.book.id)?,
+                last_chunk_time: self.store.last_chunk_time(synced.book.id)?,
             });
         }
         listing
@@ -284,6 +287,7 @@ impl App {
             moved: synced.moved,
             is_current: true,
             last_chunk: self.store.last_chunk(synced.book.id)?,
+            last_chunk_time: self.store.last_chunk_time(synced.book.id)?,
         })
     }
 

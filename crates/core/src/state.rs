@@ -510,6 +510,22 @@ impl Store {
         Ok(last_chunk(&self.db, book_id)?.map(|(_, chunk)| chunk))
     }
 
+    /// When the chunk that [`Self::last_chunk`] finds was made, as `2026-12-29 18:05` in the
+    /// time zone of this computer.
+    pub fn last_chunk_time(&self, book_id: i64) -> Result<Option<String>> {
+        let time = self
+            .db
+            .query_row(
+                "SELECT strftime('%Y-%m-%d %H:%M', created_at, 'localtime') FROM chunks
+                 WHERE book_id = ?1 AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
+                [book_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // SQLite returns nothing for a time that it cannot read.
+        Ok(time.flatten())
+    }
+
     /// Logs a finished chunk, moves the book to its end and makes it the current one: all of
     /// that or nothing.
     /// Fails if the position moved since the chunk was planned.
@@ -798,6 +814,32 @@ mod tests {
         assert_eq!(store.undo(id).unwrap().unwrap().number, 1);
         assert_eq!(store.book("one", "One").unwrap().position, ms(0));
         assert_eq!(store.undo(id).unwrap(), None);
+    }
+
+    #[test]
+    fn the_time_is_that_of_the_last_chunk_that_was_not_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("a.db")).unwrap();
+        let id = store.book("one", "One").unwrap().id;
+        assert_eq!(store.last_chunk_time(id).unwrap(), None);
+        store.record_chunk(id, &chunk(1, 0, 1_000)).unwrap();
+        store
+            .db
+            .execute("UPDATE chunks SET created_at = '2026-01-15T12:30:59Z'", [])
+            .unwrap();
+        let first = store.last_chunk_time(id).unwrap().unwrap();
+        // The rest depends on the time zone.
+        assert!(
+            first.starts_with("2026-01-1") && first.len() == 16,
+            "{first}"
+        );
+
+        store.record_chunk(id, &chunk(2, 1_000, 2_000)).unwrap();
+        assert!(store.last_chunk_time(id).unwrap().unwrap() > first);
+        store.undo(id).unwrap();
+        assert_eq!(store.last_chunk_time(id).unwrap(), Some(first));
+        store.undo(id).unwrap();
+        assert_eq!(store.last_chunk_time(id).unwrap(), None);
     }
 
     #[test]
