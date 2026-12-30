@@ -118,6 +118,7 @@ fn the_whole_loop_works_without_a_terminal() {
     let message = harness.state().message.as_ref().unwrap();
     assert!(!message.is_problem, "{}", message.text);
     assert_eq!(songs(dir.path()), 1);
+    harness.get_by_label_contains("Last workout made 20");
     let place = harness.state().chosen().unwrap().position;
     assert!(place > Position::from_ms(29 * MINUTE_MS), "{place}");
 

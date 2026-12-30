@@ -549,6 +549,9 @@ impl Window {
     fn last_workout(&mut self, ui: &mut Ui, book: &BookStatus, chunk: &Chunk) {
         let length = chunk.listening_time();
         let Some(heard) = &mut self.heard else {
+            if let Some(time) = &book.last_chunk_time {
+                ui.label(small(format!("Last workout made {time}")));
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(dim(format!("Last time: {} to {}", chunk.start, chunk.end)));
                 if link(ui, "Didn't finish it?").clicked() {

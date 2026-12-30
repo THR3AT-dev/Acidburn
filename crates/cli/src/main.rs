@@ -265,6 +265,12 @@ fn list(app: &mut App, files: bool) -> Result<(), Box<dyn StdError>> {
                 book.remaining()
             );
         }
+        if let (Some(chunk), Some(time)) = (&book.last_chunk, &book.last_chunk_time) {
+            println!(
+                "    last chunk made {time}, {} to {}",
+                chunk.start, chunk.end
+            );
+        }
         if book.moved {
             println!("    found in a new place, so your position moved with it");
         }

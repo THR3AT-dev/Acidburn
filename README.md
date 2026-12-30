@@ -48,7 +48,7 @@ cargo install --path crates/cli   # the command line, if you want it too
 
 ## The window
 
-<img src="assets/screenshots/window.png" width="320" alt="The main window: The Art of War continues at 0:30:15, with a slider for the length and the Send to Headphones button">
+<img src="assets/screenshots/window.png" width="320" alt="The main window: The Art of War continues at 0:30:15 and shows when the last workout was made, with a slider for the length and the Send to Headphones button">
 
 1. Plug in your headphones and start Acidburn. The first time, it asks for the folders below.
 2. Choose a book, and a length with the slider.
@@ -69,6 +69,8 @@ The folders are:
 The headphones are emptied each time, so only the new workout is on them. If they have files that Acidburn did not put there, it shows them and asks before deleting them. Hidden files and those of the system, such as `System Volume Information`, always stay.
 
 Your place in the book only moves if the workout gets to the headphones. If you cancel, or the cable comes loose, you can simply try again.
+
+Under your place in the book, the window shows the date and time the last workout was made, so you can tell whether you already took one today. `acidburn list` shows it too.
 
 - **Didn't finish it?** sets your place by how much of the last workout you heard. Choose 0 minutes to go back to before it.
 - **Send it again** copies the last workout once more, without moving your place.

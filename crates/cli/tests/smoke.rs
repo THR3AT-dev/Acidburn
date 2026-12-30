@@ -63,7 +63,12 @@ fn remembers_the_place_between_runs() {
         out.join("The Art of War - 002 - 01h05m00s-01h07m00s.mp3")
             .is_file()
     );
-    assert!(run(&["list"]).contains("at 1:07:00 of 1:12:17"));
+    let list = run(&["list"]);
+    assert!(list.contains("at 1:07:00 of 1:12:17"));
+    let last = list
+        .lines()
+        .find(|line| line.ends_with(", 1:05:00 to 1:07:00"));
+    assert!(last.unwrap().contains("last chunk made 20"), "{list}");
 
     // Splitting is a setting that one workout can override.
     let created = |text: String| text.matches("Created").count();
